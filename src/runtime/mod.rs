@@ -1,0 +1,126 @@
+//! Backend-neutral record model and host API.
+// Runtime-only SDK builds have no sink to read the records.
+#![cfg_attr(not(any(feature = "local", feature = "otlp")), allow(dead_code))]
+#[cfg(any(feature = "local", feature = "otlp"))]
+mod adapters;
+mod dispatcher;
+mod lifecycle;
+mod log;
+mod metric;
+mod span;
+
+#[cfg(any(feature = "otlp", test))]
+use crate::metrics;
+use crate::{AttributeValue, Attributes, Gauge, GaugeDef, SpanDef, TraceDef};
+use anyhow::Result;
+pub use dispatcher::AdapterStats;
+use dispatcher::Dispatcher;
+pub use lifecycle::{InitOptions, InitOptionsBuilder, ObservationGuard, global, init};
+pub use log::{Level, Logger};
+pub use metric::Metrics;
+use opentelemetry::trace::{SpanContext, SpanId, SpanKind};
+pub use span::{ActiveSpan, Tracer, headers};
+use std::{
+    sync::Arc,
+    time::{SystemTime, UNIX_EPOCH},
+};
+
+#[derive(Debug, Clone, Copy)]
+#[cfg_attr(not(feature = "otlp"), allow(dead_code))]
+enum Operation {
+    Root(TraceDef),
+    Child(SpanDef),
+}
+
+impl Operation {
+    #[cfg(any(feature = "otlp", test))]
+    fn name(self) -> &'static str {
+        match self {
+            Self::Root(t) => t.name(),
+            Self::Child(s) => s.name(),
+        }
+    }
+}
+
+#[derive(Debug)]
+#[cfg_attr(not(feature = "otlp"), allow(dead_code))]
+enum Signal {
+    Log {
+        level: Level,
+        message: String,
+        context: Option<SpanContext>,
+    },
+    Gauge {
+        metric: GaugeDef,
+        value: i64,
+    },
+    Span {
+        operation: Operation,
+        context: SpanContext,
+        parent_id: Option<SpanId>,
+        kind: SpanKind,
+        duration_ns: u64,
+    },
+}
+
+#[derive(Debug)]
+struct Record {
+    time_ns: u64,
+    signal: Signal,
+    attributes: Attributes,
+}
+
+fn now_ns() -> u64 {
+    SystemTime::now()
+        .duration_since(UNIX_EPOCH)
+        .unwrap_or_default()
+        .as_nanos() as u64
+}
+
+/// One facade for all producers in this process. Obtain a lease via [`init`] or [`global`].
+pub struct AgentOTel {
+    pub metric: Metrics,
+    pub log: Logger,
+    pub trace: Tracer,
+    service_name: String,
+    instance_id: String,
+    dispatcher: Arc<Dispatcher>,
+}
+
+impl AgentOTel {
+    fn new(service_name: String, instance_id: String, dispatcher: Dispatcher) -> Self {
+        let dispatcher = Arc::new(dispatcher);
+        Self {
+            metric: Metrics {
+                dispatcher: dispatcher.clone(),
+            },
+            log: Logger::new(dispatcher.clone(), None),
+            trace: Tracer {
+                dispatcher: dispatcher.clone(),
+            },
+            service_name,
+            instance_id,
+            dispatcher,
+        }
+    }
+
+    pub fn service_name(&self) -> &str {
+        &self.service_name
+    }
+    pub fn instance_id(&self) -> &str {
+        &self.instance_id
+    }
+    pub fn journey_id(&self) -> &str {
+        &self.dispatcher.journey_id
+    }
+    pub fn diagnostics(&self) -> Vec<AdapterStats> {
+        self.dispatcher.diagnostics()
+    }
+
+    fn finish(self) -> Result<Vec<(&'static str, usize)>> {
+        drop((self.metric, self.log, self.trace));
+        Arc::try_unwrap(self.dispatcher)
+            .map_err(|_| anyhow::anyhow!("signal handles still in use"))?
+            .finish()
+    }
+}

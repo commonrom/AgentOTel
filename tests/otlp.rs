@@ -1,0 +1,249 @@
+#![cfg(feature = "otlp")]
+use agent_otel::{
+    Attributes, InitOptions, ModelDims, ModelTier, headers, init, metrics, spans, traces,
+};
+use anyhow::{Result, anyhow};
+use opentelemetry_proto::tonic::{
+    collector::{
+        logs::v1::ExportLogsServiceRequest, metrics::v1::ExportMetricsServiceRequest,
+        trace::v1::ExportTraceServiceRequest,
+    },
+    common::v1::{KeyValue, any_value::Value},
+    metrics::v1::metric,
+    trace::v1::span::SpanKind,
+};
+use prost::Message;
+use std::{collections::HashMap, process::Command, sync::Arc, thread};
+use tiny_http::{Response, Server};
+
+// A fresh subprocess for each environment. Never mutate environment variables under other tests.
+fn child(case: &str) -> Result<Command> {
+    let mut cmd = Command::new(std::env::current_exe()?);
+    cmd.args(["--exact", "host", "--nocapture"])
+        .env_clear()
+        .env("TEST_CASE", case)
+        .env("CODEAGENT_OTEL_ENABLED", "true");
+    Ok(cmd)
+}
+
+#[tokio::test]
+async fn host() -> Result<()> {
+    let Ok(case) = std::env::var("TEST_CASE") else {
+        return Ok(());
+    };
+    let result = init(
+        InitOptions::builder()
+            .service_name("host")
+            .instance_id("node")
+            .build(),
+    );
+    if case == "bad" {
+        let message = result
+            .err()
+            .expect("configuration was accepted")
+            .to_string();
+        assert!(!message.contains("do-not-print"));
+        return Ok(());
+    }
+    let otel = result?;
+    assert_eq!(otel.service_name(), "env-host");
+    let carrier: HashMap<_, _> = [
+        (
+            headers::TRACEPARENT.into(),
+            "00-11111111111111111111111111111111-2222222222222222-01".into(),
+        ),
+        (headers::TRACESTATE.into(), "vendor=state".into()),
+        (headers::JOURNEY_ID.into(), "client-journey".into()),
+    ]
+    .into();
+    let mut operation = otel.trace.accept(spans::HANDLE_REQUEST, &carrier);
+    operation.set_attribute("ok", true);
+    operation.in_scope(|| {
+        otel.log
+            .info_with("done", Attributes::new().with("items", 2))
+    });
+    operation.end();
+    otel.log.debug("outside");
+    let turn = otel.trace.start(traces::AGENT_TURN);
+    let call = turn.start_client(spans::SDK_REQUEST);
+    call.end();
+    turn.end();
+    let dims = ModelDims {
+        tier: ModelTier::Fast,
+        streaming: true,
+    };
+    otel.metric.gauge_with(metrics::MODEL_LATENCY, 120, dims);
+    otel.metric.gauge_with(metrics::MODEL_TOKENS, 21, dims);
+    otel.metric.gauge(metrics::QUEUE_DEPTH, 7);
+    let counts = otel.shutdown()?.unwrap();
+    match case.as_str() {
+        "all" => {
+            assert!(counts.contains(&("otlp", 8)) && counts.contains(&("model-metrics", 2)));
+            #[cfg(feature = "local")]
+            assert!(counts.contains(&("local-log", 1)));
+        }
+        "logs" => assert_eq!(counts, [("otlp", 2)]),
+        _ => panic!("unknown case"),
+    }
+    Ok(())
+}
+
+fn text<'a>(attrs: &'a [KeyValue], key: &str) -> &'a str {
+    let field = attrs.iter().find(|a| a.key == key).unwrap();
+    let Some(Value::StringValue(value)) = field.value.as_ref().unwrap().value.as_ref() else {
+        panic!("expected string")
+    };
+    value
+}
+
+#[test]
+fn loopback_decodes_filtered_otlp_requests_and_real_parentage() -> Result<()> {
+    let server = Arc::new(Server::http("127.0.0.1:0").map_err(|e| anyhow!(e))?);
+    let base = format!("http://{}", server.server_addr());
+    let listener = server.clone();
+    let receiver =
+        thread::spawn(move || -> Result<_> {
+            let mut records = Vec::new();
+            for mut req in listener.incoming_requests() {
+                assert!(req.headers().iter().any(|v| v.field.equiv("content-type")
+                    && v.value.as_str() == "application/x-protobuf"));
+                let mut data = vec![];
+                req.as_reader().read_to_end(&mut data)?;
+                records.push((req.url().to_owned(), data));
+                req.respond(Response::from_data(Vec::new()))?;
+            }
+            Ok(records)
+        });
+    let tmp = tempfile::tempdir()?;
+    let file = tmp.path().join("log.jsonl");
+    let status = child("all")?
+        .env("OTEL_SERVICE_NAME", "env-host")
+        .env("CODEAGENT_OTEL_LOCAL_LOG", &file)
+        .env(
+            "CODEAGENT_OTEL_LOGS_ENDPOINT",
+            format!("{base}/custom/logs"),
+        )
+        .env(
+            "CODEAGENT_OTEL_METRICS_ENDPOINT",
+            format!("{base}/primary/metrics"),
+        )
+        .env(
+            "CODEAGENT_OTEL_TRACES_ENDPOINT",
+            format!("{base}/custom/traces"),
+        )
+        .env(
+            "CODEAGENT_OTEL_MODEL_METRICS_ENDPOINT",
+            format!("{base}/other/metrics"),
+        )
+        .status()?;
+    assert!(status.success());
+    let status = child("logs")?
+        .env("OTEL_SERVICE_NAME", "env-host")
+        .env("CODEAGENT_OTEL_LOGS_ENDPOINT", format!("{base}/just/logs"))
+        .status()?;
+    assert!(status.success());
+    server.unblock();
+    let records = receiver.join().unwrap()?;
+    let (mut logs, mut spans, mut primary, mut other, mut logs_only) =
+        (vec![], vec![], vec![], vec![], 0);
+    for (path, bytes) in records {
+        let bytes = bytes.as_slice();
+        match path.as_str() {
+            "/custom/logs" => {
+                let batch = ExportLogsServiceRequest::decode(bytes)?;
+                let group = &batch.resource_logs[0];
+                let resource = &group.resource.as_ref().unwrap().attributes;
+                assert_eq!(text(resource, "service.name"), "env-host");
+                assert_eq!(text(resource, "service.instance.id"), "node");
+                logs.push(group.scope_logs[0].log_records[0].clone());
+            }
+            "/custom/traces" => spans.push(
+                ExportTraceServiceRequest::decode(bytes)?.resource_spans[0].scope_spans[0].spans[0]
+                    .clone(),
+            ),
+            "/primary/metrics" | "/other/metrics" => {
+                let batch = ExportMetricsServiceRequest::decode(bytes)?;
+                let metric = &batch.resource_metrics[0].scope_metrics[0].metrics[0];
+                let Some(metric::Data::Gauge(g)) = &metric.data else {
+                    panic!("not gauge")
+                };
+                let attrs = &g.data_points[0].attributes;
+                if metric.name == "queue.depth" {
+                    assert!(attrs.is_empty())
+                } else {
+                    assert_eq!(attrs.len(), 2);
+                    assert_eq!(text(attrs, "model.tier"), "fast")
+                }
+                let output = if path.starts_with("/primary") {
+                    &mut primary
+                } else {
+                    &mut other
+                };
+                output.push(metric.name.clone());
+            }
+            "/just/logs" => logs_only += 1,
+            _ => panic!("unsubscribed signal"),
+        }
+    }
+    assert_eq!(logs_only, 2);
+    assert_eq!(primary, ["model.latency", "model.tokens", "queue.depth"]);
+    assert_eq!(other, primary[..2]);
+    assert_eq!(logs.len(), 2);
+    assert_eq!(spans.len(), 3);
+    let server = &spans[0];
+    assert_eq!(server.kind, SpanKind::Server as i32);
+    assert_eq!(server.trace_id, [0x11; 16]);
+    assert_eq!(server.parent_span_id, [0x22; 8]);
+    assert_eq!(server.trace_state, "vendor=state");
+    assert_eq!(
+        text(&server.attributes, "client.journey_id"),
+        "client-journey"
+    );
+    let journey = text(&server.attributes, "journey_id");
+    assert_ne!(journey, "client-journey");
+    assert_eq!(text(&logs[0].attributes, "journey_id"), journey);
+    assert_eq!(logs[0].span_id, server.span_id);
+    assert_eq!(logs[0].trace_id, server.trace_id);
+    assert!(logs[1].trace_id.is_empty() && logs[1].span_id.is_empty());
+    assert_eq!(spans[1].kind, SpanKind::Client as i32);
+    assert_eq!(spans[1].parent_span_id, spans[2].span_id);
+    assert!(spans[2].parent_span_id.is_empty());
+    #[cfg(feature = "local")]
+    {
+        let line: serde_json::Value = serde_json::from_slice(&std::fs::read(file)?)?;
+        assert_eq!(line["message"], "done");
+        assert_eq!(line["attributes"]["journey_id"], journey);
+        assert_eq!(line["attributes"]["items"], 2);
+    }
+    Ok(())
+}
+
+#[test]
+fn reject_unsafe_endpoints_and_headers_without_disclosing_credentials() -> Result<()> {
+    for (url, setting, value) in [
+        (
+            "http://example.invalid/v1/logs",
+            "AUTH_TOKEN",
+            "do-not-print",
+        ),
+        ("http://127.0.0.1/v1/logs", "AUTH_TOKEN", "do-not-print"),
+        (
+            "https://example.invalid/v1/logs?key=do-not-print",
+            "HEADERS",
+            "{}",
+        ),
+        (
+            "https://example.invalid/v1/logs",
+            "HEADERS",
+            r#"{"Host":"do-not-print"}"#,
+        ),
+        ("https://example.invalid/v1/logs", "HEADERS", "do-not-print"),
+    ] {
+        let output = child("bad")?
+            .env("CODEAGENT_OTEL_LOGS_ENDPOINT", url)
+            .env(format!("CODEAGENT_OTEL_{setting}"), value)
+            .output()?;
+        assert!(output.status.success());
+    }
+    Ok(())
+}

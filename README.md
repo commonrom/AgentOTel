@@ -1,0 +1,103 @@
+# AgentOTel
+
+Rust 进程内可观测组件。业务代码只负责记录发生了什么；每个 Adapter 决定接收哪些记录、写到哪里。**分流发生在 OTLP 编码之前**，不需要先把全量数据交给中心服务。
+
+![AgentOTel 架构：各进程独立初始化，按订阅分发至三路输出](docs/architecture.png)
+
+## 作为 Git 依赖接入
+
+Cargo 包名 `agent-otel`，Rust 路径 `agent_otel`。这是独立的 `0.3.0` 接口，未发布到 crates.io。将下面的占位符替换为已验收的完整提交 SHA。同一进程中的宿主、库和 SDK 应使用完全相同的 Git URL 和 `rev`，避免加载多个运行时。
+
+```toml
+[dependencies]
+agent-otel = { git = "https://github.com/commonrom/AgentOTel.git", rev = "<commit-sha>" }
+```
+
+- 默认启用 `local` 和 `otlp`。`local` 仅含文件输出，`otlp` 仅含远端输出，两者都包含 `runtime`。
+- 只负责上下文传递的 SDK 可使用 `default-features = false, features = ["runtime"]`。SDK 使用宿主传入的 `&AgentOTel` 或 `global()`，不自行初始化导出器。
+- 不启用任何 feature 时只保留声明目录和属性类型。用 `cargo run --locked --no-default-features --example catalog` 查看当前声明。
+
+## 初始化与埋点
+
+```rust
+use agent_otel::{Attributes, InitOptions, ModelDims, ModelTier, metrics, spans, traces};
+
+fn main() -> Result<(), Box<dyn std::error::Error>> {
+    let otel = agent_otel::init(InitOptions::builder()
+        .service_name("example-worker")
+        .local_log("worker.jsonl")
+        .build())?;
+    otel.log.info("ready"); // 有 journey_id，没有虚构的 trace_id、span_id
+    let mut turn = otel.trace.start(traces::AGENT_TURN);
+    turn.set_attribute("session.id", "example");
+    let mut call = turn.start_span(spans::MODEL_CALL);
+    call.set_attribute("model.name", "example-model");
+    call.in_scope(|| {
+        otel.log.info_with("done", Attributes::new().with("attempt", 1));
+        otel.metric.gauge_with(metrics::MODEL_LATENCY, 240,
+            ModelDims { tier: ModelTier::Fast, streaming: true });
+    });
+    call.end(); // 也可以让它离开作用域；两种方式都只结束一次
+    turn.end();
+    otel.shutdown()?;
+    Ok(())
+}
+```
+
+可执行的 [turn 示例](examples/turn.rs) 刻意关闭环境变量读取，运行 `cargo run --locked --example turn` 只会追加 `turn.jsonl`。
+
+- **生命周期**：进程首次 `init` 生成 `journey_id`。可通过 `.instance_id(...)` 指定服务实例标识，默认生成 UUID。相同服务复用运行时；服务名或显式实例 ID 冲突则报错。首个初始化决定输出配置，之后不会热加载。最后一个 guard 释放时排空队列；显式 `shutdown()` 可检查错误，非最后一个调用返回 `Ok(None)`。
+- **Trace**：一次交互一条 Trace，根 Span 表示整轮操作，模型、工具等操作用子 Span。Session 只是业务关联属性，多轮可以有相同的 Session。子 Span 借用父对象，不能比它活得更久。
+- **Log**：`otel.log.debug/info/warn/error` 不需要声明；`*_with` 支持文本、整数、有限浮点数、布尔属性。`span.log.info(...)` 显式关联；`span.in_scope(|| ...)` 让普通日志自动关联。仅创建 Span 不会改变当前上下文。异步请用 `span.instrument(future).await`，不要用同步闭包包裹 future 的构造。新任务需要显式传递上下文。
+- **Metric**：当前实现整数 Gauge。`otel.metric.gauge(metrics::QUEUE_DEPTH, 3)` 不传维度，`gauge_with` 只接受该声明绑定的维度类型。不把 Journey、Session、请求 ID 放进指标标签。
+
+## 跨进程传递
+
+每个进程独立调用 `init`，不同进程不共享运行时或队列。每个请求使用全新的载体，不能用一个全局变量存储“当前请求”。这里只展示传输边界，HTTP、SSE 连接和重连由调用方管理。
+
+```rust
+// 发送端：SDK 在真正发请求时创建 CLIENT Span，代入实际请求的 headers。
+let request = turn.start_client(spans::SDK_REQUEST);
+let mut headers = std::collections::HashMap::new();
+request.inject(&mut headers);
+// 保持 request 存活直到请求完成或失败。
+
+// 接收端：从受信任请求中提取小写 header，创建 SERVER Span。
+let server = otel.trace.accept(spans::HANDLE_REQUEST, &headers);
+server.in_scope(|| otel.log.info("handling request"));
+```
+
+`inject`/`accept` 使用 OpenTelemetry W3C 传播器传递 `traceparent` 和 `tracestate`。接收端使用真实 CLIENT Span ID 作为父 ID，保留自己的 Journey，并将 `x-codeagent-journey-id` 记为 `client.journey_id`。没有有效父上下文时开启新 Trace，不会意外接入同线程的其他请求。远端未采样时继续传递上下文，但不导出对应 Span。不要将外来标识用于鉴权。
+
+## 订阅与配置
+
+默认没有远端地址、凭据或文件路径。初始化从环境读取配置；`.without_env()` 可禁用读取。启用远端需 `CODEAGENT_OTEL_ENABLED=true`，并指定至少一个**完整**信号 URL，不自动追加路径。
+
+| 适配器 | 匹配规则 | 目的地 |
+|---|---|---|
+| `FullOtlpAdapter` | 所有已配置的信号，缺少端点的信号不入队 | `CODEAGENT_OTEL_LOGS_ENDPOINT`、`CODEAGENT_OTEL_TRACES_ENDPOINT`、`CODEAGENT_OTEL_METRICS_ENDPOINT` |
+| `LocalLogAdapter` | INFO、WARN、ERROR | `.local_log(path)` 优先于 `CODEAGENT_OTEL_LOCAL_LOG`，独立于远端开关 |
+| `MetricOtlpAdapter` | 只收 `model.latency`、`model.tokens` | `CODEAGENT_OTEL_MODEL_METRICS_ENDPOINT` |
+
+例如，INFO 同时写本地和全量端点；模型指标同时发送至两处；队列深度不发往模型平台。订阅不是互斥的，当前也不提供历史回放。
+
+- 文件按 `.log`、`.txt`、`.jsonl` 选择带时间和级别的日志、正文加制表符和元数据、单行 JSON。父目录应已存在，每个进程指定独立文件。元数据包含服务、时间、属性及有效的关联 ID。Unix 新建文件权限上限为 `0600`。
+- OTLP/HTTP Protobuf，默认要求 HTTPS，只有数字回环地址允许不带认证和自定义头的 HTTP。不跟随重定向。`OTEL_SERVICE_NAME` 可覆盖宿主名（启用 `otlp` 时），请避免不同进程无意中使用相同的名字。
+- 全量平台可设置 `CODEAGENT_OTEL_HEADERS`（JSON 字符串映射）或 `CODEAGENT_OTEL_HEADERS_FILE`，以及 `CODEAGENT_OTEL_AUTH_TOKEN`（Bearer）、`CODEAGENT_OTEL_CA_FILE`（PEM）。全量平台的三个信号共用上述设置，请只配置同一信任域内的地址。模型平台使用独立的 `CODEAGENT_OTEL_MODEL_` 前缀，不继承全量平台的凭据。
+- 结构化属性会遮盖部分常见敏感键。**自由文本、资源名称和任意业务字段不保证脱敏**；不要传入密钥、原始请求或用户内容。
+
+## 扩展与验证
+
+1. 在 [catalog.rs](src/catalog.rs) 声明 Metric、Trace 或 Span；宏生成常量及 `metrics::ALL`、`traces::ALL`、`spans::ALL`。日志不经过目录。
+2. 在 [adapters](src/runtime/adapters/) 内实现 `Adapter` 并在 `install` 注册。`subscription()` 返回轻量筛选策略，`deliver()` 在该路工作线程执行 I/O。仅添加文件格式时修改 [格式策略](src/runtime/adapters/log_format.rs)。业务方无需更改埋点。
+3. `AgentOTel` 是 Facade；[Dispatcher](src/runtime/dispatcher.rs) 按 Observer 方式通知所有命中的订阅者；策略和输出适配分别由 Strategy 与 Adapter 承担。每路队列容量 128，满时只拒绝该路新记录。`diagnostics()` 返回各路成功、失败与丢弃计数。
+
+这是尽力投递，不是可靠消息队列。每次 OTLP 请求发送一条记录，超时 3 秒。关闭时工作线程最多再取约 3 秒的积压记录，在途 I/O 可能继续；同步关闭会等待工作线程退出。未实现批量、自动重试、持久化、轮转、全局 `tracing` subscriber 或自动 HTTP/SSE 接管。
+
+```sh
+cargo fmt --check
+cargo clippy --locked --all-targets -- -D warnings
+cargo test --locked
+```
+
+测试用本机回环接收并独立解码 OTLP 请求，验证订阅重叠、上下文隔离、父子关系、文件输出和禁用端点。测试不需要生产 Collector。
