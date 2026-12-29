@@ -1,5 +1,16 @@
 # API 接入指南
 
+`topics` 预览版见 [示例](../examples/topics.rs) 和 [设计说明](design/2026-12-29/README.md)。两套 API 的 Logger 都支持以下写法；只有最后的级别方法才发布，属性不影响下一条日志。默认 API 的原有 `*_with` 和脱敏规则不变。
+
+```rust
+ctx.log
+    .attr("user", mask_user_name(user))
+    .attr("account", mask_account(account))
+    .info("用户登录");
+```
+
+## 默认 Adapter API
+
 先运行 `cargo doc --locked --all-features --no-deps --open` 查看完整类型和方法签名。下面列出调用顺序与生命周期。
 
 | 责任 | 入口 | 约束 |

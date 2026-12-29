@@ -6,7 +6,26 @@ Rust 进程内可观测组件。业务代码只负责记录发生了什么；每
 
 [API 指南](docs/api.md) · [运行手册](docs/operations.md) · [迁移与回滚](docs/migration.md) · [验收报告](docs/acceptance.md) · [发布流程](docs/releasing.md) · [Archify 源图](docs/architecture.archify.json)
 
-## 作为 Git 依赖接入
+## 显式上下文和 Topic 订阅（可选预览）
+
+启用 `default-features = false, features = ["topics"]` 使用 `agent_otel::topics`。业务在自己的仓库声明 Trace、Span 和指标，初始化时注册订阅。没有内置消费方、队列或隐式当前 Span。**由业务在发布前脱敏**。下方的默认 Adapter API 继续兼容，两个入口不能在同一进程同时初始化。
+
+```rust
+let ctx = otel.new(trace::RUN).start(span::REQUEST)?;
+ctx.log
+    .attr("user", mask_user_name(user))
+    .attr("account", mask_account(account))
+    .info("用户登录");
+ctx.end();
+```
+
+[可执行示例](examples/topics.rs) · [声明、订阅与交付边界](docs/design/2026-12-29/topics.md) · [上下文](docs/design/2026-12-29/context.md) · [验证与待定项](docs/design/2026-12-29/verification.md)
+
+```sh
+cargo run --locked --no-default-features --features topics --example topics
+```
+
+## 默认 Adapter API：作为 Git 依赖接入
 
 Cargo 包名 `agent-otel`，Rust 路径 `agent_otel`。这是独立的 `0.4.0` 接口，未发布到 crates.io。将下面的占位符替换为已验收的完整提交 SHA。同一进程中的宿主、库和 SDK 应使用完全相同的 Git URL 和 `rev`，避免加载多个运行时。
 

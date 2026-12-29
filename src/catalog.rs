@@ -22,6 +22,21 @@ pub struct MetricDef {
 }
 
 impl MetricDef {
+    #[cfg(feature = "topics")]
+    pub(crate) const fn declared(
+        kind: MetricKind,
+        name: &'static str,
+        unit: &'static str,
+        keys: &'static [&'static str],
+    ) -> Self {
+        Self {
+            kind,
+            name,
+            unit,
+            keys,
+        }
+    }
+
     pub fn kind(self) -> MetricKind {
         self.kind
     }

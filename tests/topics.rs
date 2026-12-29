@@ -1,0 +1,321 @@
+#![cfg(feature = "topics")]
+use agent_otel::topics::*;
+use anyhow::Result;
+use std::sync::{
+    Arc, Mutex,
+    atomic::{AtomicUsize, Ordering::SeqCst},
+};
+
+// A production host owns one process runtime. Give each test an independent lifetime.
+static TEST_PROCESS: Mutex<()> = Mutex::new(());
+const RUN: TraceDef = TraceDef::new("demo.run");
+const ROOT: SpanDef = SpanDef::new("demo.root");
+const STEP: SpanDef = SpanDef::new("demo.step").kind(SpanKind::Client);
+const CALLS: Counter = Counter::new("demo.calls", "{call}", &["result"]);
+const LOAD: Gauge = Gauge::new("other.load", "1", &[]);
+const TIME: Histogram = Histogram::new("demo.duration", "ms", &[]);
+
+#[derive(Default, Clone)]
+struct Capture(Arc<Mutex<Vec<Arc<Record>>>>);
+impl Subscriber for Capture {
+    fn accept(&self, record: Arc<Record>) {
+        self.0.lock().unwrap().push(record);
+    }
+}
+impl Capture {
+    fn take(&self) -> Vec<Arc<Record>> {
+        std::mem::take(&mut *self.0.lock().unwrap())
+    }
+}
+
+fn builder() -> Result<Builder> {
+    let mut b = Builder::new("example");
+    b.register(RUN)?;
+    b.register(ROOT)?;
+    b.register(STEP)?;
+    b.register(CALLS)?;
+    b.register(LOAD)?;
+    b.register(TIME)?;
+    Ok(b)
+}
+
+#[test]
+fn declarations_are_frozen_qualified_and_checked_before_publication() -> Result<()> {
+    let _guard = TEST_PROCESS.lock().unwrap();
+    let mut b = builder()?;
+    b.register(STEP)?;
+    b.register(CALLS)?;
+    b.register(SpanDef::new("other.step"))?;
+    assert!(b.register(SpanDef::new("demo.step")).is_err());
+    assert!(
+        b.register(Gauge::new("demo.calls", "{call}", &["result"]))
+            .is_err()
+    );
+    assert!(
+        b.register(Counter::new("demo.calls", "1", &["result"]))
+            .is_err()
+    );
+    assert!(
+        b.register(Counter::new("demo.calls", "{call}", &[]))
+            .is_err()
+    );
+    assert!(
+        b.register(Counter::new("demo.x", "1", &["a", "a"]))
+            .is_err()
+    );
+    assert!(b.register(SpanDef::new("demo.*")).is_err());
+    let events = Capture::default();
+    for invalid in [
+        "",
+        "logs.*",
+        "metrics..*",
+        "metrics.*.x",
+        "spans.x*",
+        "unknown",
+    ] {
+        assert!(b.subscribe(invalid, Filter::all(), events.clone()).is_err());
+    }
+    b.subscribe("*", Filter::all(), events.clone())?;
+    let otel = b.init()?;
+    assert_eq!(otel.catalog().iter().count(), 7);
+    assert!(otel.new(TraceDef::new("bad.trace")).start(ROOT).is_err());
+    assert!(otel.new(RUN).start(SpanDef::new("demo.step")).is_err());
+    assert!(otel.metric.attr("user", "x").counter(CALLS, 1).is_err());
+    assert!(
+        otel.metric
+            .counter(Counter::new("demo.calls", "1", &[]), 1)
+            .is_err()
+    );
+    assert!(otel.metric.gauge(LOAD, f64::NAN).is_err());
+    assert!(events.take().is_empty());
+    otel.metric.histogram(TIME, 3.5)?;
+    assert_eq!(events.take().len(), 1);
+    Ok(())
+}
+
+#[test]
+fn log_attrs_publish_at_the_terminal_call_only_and_do_not_leak() -> Result<()> {
+    let _guard = TEST_PROCESS.lock().unwrap();
+    let mut b = builder()?;
+    let events = Capture::default();
+    b.subscribe("logs", Filter::all(), events.clone())?;
+    let otel = b.init()?;
+    let ctx = otel.new(RUN).attr("batch", 7).start(ROOT)?;
+    let pending = ctx.log.attr("user", "***").attr("account", "***5");
+    drop(ctx.log.attr("unused", true));
+    assert!(events.take().is_empty());
+    pending.info("用户登录");
+    ctx.log.warn("another message");
+    otel.log.error("independent");
+    let logs = events.take();
+    assert_eq!(logs.len(), 3);
+    assert!(
+        matches!(&logs[0].signal, Signal::Log { level: Level::Info, message } if message == "用户登录")
+    );
+    assert_eq!(logs[0].attributes.len(), 2);
+    assert_eq!(logs[0].attributes["user"], "***".into());
+    assert_eq!(logs[0].attributes["account"], "***5".into());
+    assert_eq!(logs[0].context.as_ref(), Some(ctx.identity()));
+    assert_eq!(logs[1].context, logs[0].context);
+    assert!(logs[1].attributes.is_empty());
+    assert!(logs[2].context.is_none() && logs[2].trace.is_none());
+    assert_eq!(logs[2].resource.journey_id, otel.resource().journey_id);
+    Ok(())
+}
+
+#[test]
+fn topic_first_then_short_circuit_and_shared_non_exclusive_handoff() -> Result<()> {
+    let _guard = TEST_PROCESS.lock().unwrap();
+    let mut b = builder()?;
+    let all = Capture::default();
+    let alerts = Capture::default();
+    let counts = Capture::default();
+    let exact = Capture::default();
+    let evaluations = Arc::new(Mutex::new(Vec::new()));
+    let test = |label, level| {
+        let seen = evaluations.clone();
+        Filter::new(move |r| {
+            seen.lock().unwrap().push(label);
+            matches!(r.signal, Signal::Log {level: current, ..} if current == level)
+        })
+    };
+    let filter =
+        (!test("info", Level::Info)).and(test("warn", Level::Warn).or(test("error", Level::Error)));
+    b.subscribe("*", Filter::all(), all.clone())?;
+    b.subscribe("logs", filter, alerts.clone())?;
+    b.subscribe("metrics.demo.*", Filter::all(), counts.clone())?;
+    b.subscribe("metrics.demo.calls", Filter::all(), exact.clone())?;
+    let otel = b.init()?;
+    otel.log.info("info");
+    let ctx = otel.new(RUN).start(ROOT)?;
+    ctx.log.warn("warn");
+    ctx.metric.attr("result", "ok").counter(CALLS, 1)?;
+    otel.metric.gauge(LOAD, 0.25)?;
+    ctx.end();
+    let items = all.take();
+    assert_eq!(items.len(), 5);
+    assert_eq!(*evaluations.lock().unwrap(), ["info", "info", "warn"]);
+    for (capture, index) in [(alerts, 1), (counts, 2), (exact, 2)] {
+        let subset = capture.take();
+        assert_eq!(subset.len(), 1);
+        assert!(Arc::ptr_eq(&items[index], &subset[0]));
+    }
+    assert_eq!(items[2].context, items[1].context);
+    assert_eq!(items[2].attributes.len(), 1);
+    assert!(items[3].context.is_none());
+    assert!(
+        matches!(&items[4].signal, Signal::Span {definition, parent_id: None, ..} if definition == &ROOT)
+    );
+    Ok(())
+}
+
+#[test]
+fn snapshots_cross_tasks_without_extending_or_reending_parent() -> Result<()> {
+    let _guard = TEST_PROCESS.lock().unwrap();
+    let mut b = builder()?;
+    let events = Capture::default();
+    b.subscribe("*", Filter::all(), events.clone())?;
+    let otel = b.init()?;
+    let first = otel.new(RUN).attr("index", 1).start(ROOT)?;
+    let second = otel.new(RUN).start(ROOT)?;
+    let parents = [first.context(), second.context()];
+    assert_ne!(first.identity().trace_id(), second.identity().trace_id());
+    first.end();
+    drop(second);
+    assert_eq!(events.take().len(), 2);
+    tokio::runtime::Builder::new_current_thread()
+        .build()?
+        .block_on(async {
+            let jobs = parents.clone().map(|parent| {
+                tokio::spawn(async move {
+                    let mut child = parent
+                        .attr("request", parent.identity().trace_id().to_string())
+                        .start(STEP)
+                        .unwrap();
+                    tokio::task::yield_now().await;
+                    child.log.info("inside");
+                    child.set_attribute("complete", true);
+                    // No explicit end: dropping the local owner must publish exactly once.
+                })
+            });
+            for job in jobs {
+                job.await.unwrap();
+            }
+        });
+    let items = events.take();
+    assert_eq!(items.len(), 4);
+    for parent in &parents {
+        let id = parent.identity().trace_id();
+        let related: Vec<_> = items
+            .iter()
+            .filter(|r| r.context.as_ref().unwrap().trace_id() == id)
+            .collect();
+        assert_eq!(related.len(), 2);
+        assert_eq!(related[0].context, related[1].context);
+        assert_eq!(related[1].trace, Some(RUN));
+        assert_eq!(related[1].attributes["complete"], true.into());
+        assert_eq!(related[1].attributes["request"], id.to_string().into());
+        assert!(
+            matches!(&related[1].signal, Signal::Span { definition, parent_id: Some(pid), .. } if definition.kind == SpanKind::Client && *pid == parent.identity().span_id())
+        );
+    }
+    Ok(())
+}
+
+#[test]
+fn propagation_is_independent_of_subscribers_sampling_and_journeys() -> Result<()> {
+    let _guard = TEST_PROCESS.lock().unwrap();
+    let (journey, wire, identity) = {
+        let otel = builder()?.init()?; // no subscribers
+        let ctx = otel.new(RUN).start(ROOT)?;
+        (
+            otel.resource().journey_id,
+            ctx.propagation(),
+            ctx.identity().clone(),
+        )
+    };
+    let events = Capture::default();
+    let mut b = builder()?;
+    b.subscribe("spans.*", Filter::all(), events.clone())?;
+    let otel = b.init()?;
+    assert_ne!(journey, otel.resource().journey_id);
+    assert!(otel.context.init("bad", None).is_none());
+    let parent = otel.context.init(&wire.traceparent, None).unwrap();
+    assert!(parent.identity().is_remote());
+    assert_eq!(parent.propagation(), wire);
+    let unsampled = format!("00-{}-{}-00", identity.trace_id(), identity.span_id());
+    let remote = otel.context.init(&unsampled, Some("vendor=test")).unwrap();
+    assert!(events.take().is_empty());
+    let child = remote.start(STEP)?;
+    assert_eq!(child.identity().trace_id(), identity.trace_id());
+    assert_ne!(child.identity().span_id(), identity.span_id());
+    assert!(!child.identity().is_remote() && !child.identity().is_sampled());
+    assert_eq!(
+        child.propagation().tracestate.as_deref(),
+        Some("vendor=test")
+    );
+    child.end();
+    let items = events.take();
+    assert_eq!(items.len(), 1);
+    assert!(
+        matches!(&items[0].signal, Signal::Span {parent_id: Some(id), ..} if *id == identity.span_id())
+    );
+    assert!(items[0].trace.is_none()); // no fabricated remote business declaration
+    Ok(())
+}
+
+#[test]
+fn failing_handoffs_do_not_stop_fanout_and_shutdown_follows_last_lease() -> Result<()> {
+    let _guard = TEST_PROCESS.lock().unwrap();
+    struct Notify(Arc<AtomicUsize>);
+    impl Subscriber for Notify {
+        fn accept(&self, _: Arc<Record>) {
+            panic!("subscriber failed");
+        }
+        fn shutdown(&self) {
+            self.0.fetch_add(1, SeqCst);
+        }
+    }
+    let mut b = builder()?;
+    let calls = Arc::new(AtomicUsize::new(0));
+    let events = Capture::default();
+    b.subscribe(
+        "logs",
+        Filter::new(|_| panic!("predicate failed")),
+        Capture::default(),
+    )?;
+    b.subscribe("logs", Filter::all(), Notify(calls.clone()))?;
+    b.subscribe("logs", Filter::all(), events.clone())?;
+    let otel = b.init()?;
+    let ctx = otel.new(RUN).start(ROOT)?;
+    drop(otel);
+    assert!(builder()?.init().is_err());
+    ctx.log.info("survived");
+    assert_eq!(events.take().len(), 1);
+    assert_eq!(calls.load(SeqCst), 0);
+    ctx.end();
+    assert_eq!(calls.load(SeqCst), 1);
+    Ok(())
+}
+
+#[cfg(feature = "runtime")]
+#[test]
+fn cannot_run_both_apis_in_one_process() -> Result<()> {
+    let _guard = TEST_PROCESS.lock().unwrap();
+    let legacy = || {
+        agent_otel::init(
+            agent_otel::InitOptions::builder()
+                .service_name("demo")
+                .without_env()
+                .build(),
+        )
+    };
+    let old = legacy()?;
+    assert!(builder()?.init().is_err());
+    drop(old);
+    let current = builder()?.init()?;
+    assert!(legacy().is_err());
+    drop(current);
+    legacy()?.shutdown()?;
+    Ok(())
+}

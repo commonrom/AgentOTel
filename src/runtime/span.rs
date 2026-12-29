@@ -5,9 +5,8 @@ use super::{
 use opentelemetry::{
     Context,
     propagation::{Extractor, Injector},
-    trace::{FutureExt, TraceFlags},
+    trace::FutureExt,
 };
-use opentelemetry_sdk::trace::{IdGenerator, RandomIdGenerator};
 use std::{mem, sync::Arc, time::Instant};
 
 pub mod headers {
@@ -114,14 +113,7 @@ impl<'a> ActiveSpan<'a> {
     ) -> Self {
         let session = parent.and_then(|ctx| ctx.session.clone());
         let parent = parent.map(|ctx| &ctx.span);
-        let ids = RandomIdGenerator::default();
-        let context = SpanContext::new(
-            parent.map_or_else(|| ids.new_trace_id(), SpanContext::trace_id),
-            ids.new_span_id(),
-            parent.map_or(TraceFlags::SAMPLED, SpanContext::trace_flags),
-            false,
-            parent.map(|p| p.trace_state().clone()).unwrap_or_default(),
-        );
+        let context = crate::identity::new_span(parent);
         let identity = RequestContext {
             span: context,
             session,

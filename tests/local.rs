@@ -45,6 +45,11 @@ async fn local_formats_nested_scopes_async_isolation_and_last_drop() -> anyhow::
             .with(" ", "empty"),
     );
     let ids = [first.span_id(), second.span_id(), child.span_id()];
+    child
+        .log
+        .attr("attempt", 1)
+        .attr("api-key", "not-for-export")
+        .info("chained");
     drop(child);
     drop((first, second));
     drop(otel);
@@ -54,7 +59,7 @@ async fn local_formats_nested_scopes_async_isolation_and_last_drop() -> anyhow::
         .lines()
         .map(serde_json::from_str)
         .collect::<Result<_, _>>()?;
-    assert_eq!(logs.len(), 6);
+    assert_eq!(logs.len(), 7);
     for entry in &logs {
         assert_eq!(entry["attributes"]["journey_id"], journey);
         assert_eq!(entry["service"], "local");
@@ -65,13 +70,17 @@ async fn local_formats_nested_scopes_async_isolation_and_last_drop() -> anyhow::
             }
             "first" | "after tool" => assert_eq!(entry["span_id"], ids[0]),
             "second" => assert_eq!(entry["span_id"], ids[1]),
-            "tool" => assert_eq!(entry["span_id"], ids[2]),
+            "tool" | "chained" => assert_eq!(entry["span_id"], ids[2]),
             unexpected => panic!("unexpected log: {unexpected}"),
         }
     }
     assert_eq!(
         logs[5]["attributes"],
         json!({"api-key":"[REDACTED]", "attempt":2, "ratio":0.75, "ok":true, "journey_id":journey})
+    );
+    assert_eq!(
+        logs[6]["attributes"],
+        json!({"api-key":"[REDACTED]", "attempt":1, "journey_id":journey})
     );
     for ext in ["txt", "log"] {
         let path = dir.path().join(format!("test.{ext}"));

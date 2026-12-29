@@ -1,80 +1,15 @@
 //! Context is owned by a request/stream. No global mutable client or connection.
-use super::{ActiveSpan, SpanContext, SpanDef, SpanId, Tracer, headers};
+use super::{ActiveSpan, SpanContext, SpanDef, Tracer, headers};
 use http::{HeaderMap, HeaderValue};
 use opentelemetry::{
     Context,
     propagation::{Extractor, Injector},
-    trace::{TraceContextExt, TraceFlags, TraceId, TraceState},
+    trace::TraceContextExt,
 };
 use serde_json::{Value, json};
-use std::{collections::BTreeSet, sync::Arc};
+use std::sync::Arc;
 
-// The SDK's generic propagator accepts some short IDs and masks flags other
-// than sampled. Enforce field widths and keep all eight bits on round trips.
-fn parse_parent(raw: &str, state: Option<&str>) -> Option<SpanContext> {
-    let raw = raw.trim_matches([' ', '\t']);
-    if !(55..=512).contains(&raw.len()) || !raw.bytes().all(|c| c.is_ascii_graphic()) {
-        return None;
-    }
-    let mut fields = raw.splitn(5, '-');
-    let mut field = |width| {
-        fields.next().filter(|v| {
-            v.len() == width
-                && v.bytes()
-                    .all(|b| b.is_ascii_hexdigit() && !b.is_ascii_uppercase())
-        })
-    };
-    let version = field(2)?;
-    let trace = TraceId::from_hex(field(32)?).ok()?;
-    let parent = SpanId::from_hex(field(16)?).ok()?;
-    let flags = TraceFlags::new(u8::from_str_radix(field(2)?, 16).ok()?);
-    if version == "ff"
-        || fields
-            .next()
-            .is_some_and(|tail| version == "00" || tail.is_empty())
-    {
-        return None;
-    }
-    let sc = SpanContext::new(
-        trace,
-        parent,
-        flags,
-        true,
-        state.and_then(parse_state).unwrap_or_default(),
-    );
-    sc.is_valid().then_some(sc)
-}
-
-fn parse_state(raw: &str) -> Option<TraceState> {
-    if raw.len() > 512 || !raw.bytes().all(|b| b == b'\t' || (32..=126).contains(&b)) {
-        return None;
-    }
-    let mut seen = BTreeSet::new();
-    let mut entries = Vec::new();
-    for member in raw.split(',').map(str::trim).filter(|m| !m.is_empty()) {
-        let (key, value) = member.split_once('=')?;
-        let (key, value) = (key.trim_end(), value.trim_start());
-        let valid_key = match key.split_once('@') {
-            Some((tenant, system)) => {
-                !tenant.is_empty()
-                    && tenant.len() <= 241
-                    && system.len() <= 14
-                    && system.starts_with(|c: char| c.is_ascii_lowercase())
-            }
-            None => key.starts_with(|c: char| c.is_ascii_lowercase()),
-        };
-        if !valid_key
-            || !seen.insert(key)
-            || seen.len() > 32
-            || value.is_empty()
-            || value.contains('\t')
-        {
-            return None;
-        }
-        entries.push((key, value));
-    }
-    TraceState::from_key_value(entries).ok()
-}
+use crate::identity;
 
 /// Validated span identity and optional *local* session association. No exporter lease.
 #[derive(Clone)]
@@ -110,7 +45,7 @@ impl RequestContext {
     }
 
     pub fn parse(parent: &str, state: Option<&str>) -> Option<Self> {
-        parse_parent(parent, state).map(Self::local)
+        identity::parse_parent(parent, state).map(Self::local)
     }
     pub(super) fn extract(carrier: &dyn Extractor) -> Option<Self> {
         let parents = carrier.get_all(headers::TRACEPARENT)?;
@@ -136,16 +71,10 @@ impl RequestContext {
         self.session.as_deref()
     }
     pub fn traceparent(&self) -> String {
-        format!(
-            "00-{}-{}-{:02x}",
-            self.span.trace_id(),
-            self.span.span_id(),
-            self.span.trace_flags().to_u8()
-        )
+        identity::traceparent(&self.span)
     }
     pub fn tracestate(&self) -> Option<String> {
-        let state = self.span.trace_state().header();
-        (!state.is_empty()).then_some(state)
+        identity::tracestate(&self.span)
     }
     pub(super) fn inject(&self, carrier: &mut dyn Injector) {
         carrier.set(headers::TRACEPARENT, self.traceparent());

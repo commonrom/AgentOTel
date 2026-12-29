@@ -1,8 +1,9 @@
 use super::AgentOTel;
+use crate::process;
 use anyhow::{Result, ensure};
 use std::{
     ops::Deref,
-    sync::{Arc, Mutex, Weak},
+    sync::{Arc, Weak},
 };
 use uuid::Uuid;
 
@@ -54,8 +55,6 @@ impl InitOptionsBuilder {
     }
 }
 
-static PROCESS: Mutex<Weak<AgentOTel>> = Mutex::new(Weak::new());
-
 /// The process registry holds a weak pointer, never a permanent reference.
 #[must_use = "keep the guard until producers stop; the last guard drains all workers"]
 pub struct ObservationGuard(Option<Arc<AgentOTel>>);
@@ -93,7 +92,7 @@ impl ObservationGuard {
             return Ok(None);
         };
         // Serialize the last drain with the next initialization. Workers never use PROCESS.
-        let _lock = PROCESS.lock().unwrap_or_else(|e| e.into_inner());
+        let _lock = process::lock();
         Arc::into_inner(runtime).map(AgentOTel::finish).transpose()
     }
 }
@@ -106,7 +105,7 @@ impl Drop for ObservationGuard {
 
 /// Borrow the existing runtime without initializing a new exporter or changing config.
 pub fn global() -> Option<ObservationGuard> {
-    ObservationGuard::acquire(&PROCESS.lock().unwrap_or_else(|e| e.into_inner()))
+    ObservationGuard::acquire(&process::lock().legacy)
 }
 
 fn valid_identity(value: &str) -> bool {
@@ -118,7 +117,9 @@ fn valid_identity(value: &str) -> bool {
 
 /// Start or reuse a process runtime. Conflicting service/instance identities are rejected.
 pub fn init(mut options: InitOptions) -> Result<ObservationGuard> {
-    let mut registry = PROCESS.lock().unwrap_or_else(|e| e.into_inner());
+    let mut registry = process::lock();
+    #[cfg(feature = "topics")]
+    ensure!(!registry.topics, "topics runtime already initialized");
     #[cfg(feature = "otlp")]
     if !options.ignore_env
         && let Some(service) = super::setting("OTEL_SERVICE_NAME")?
@@ -129,7 +130,7 @@ pub fn init(mut options: InitOptions) -> Result<ObservationGuard> {
         valid_identity(&options.service_name),
         "invalid service.name"
     );
-    if let Some(runtime) = registry.upgrade() {
+    if let Some(runtime) = registry.legacy.upgrade() {
         ensure!(
             runtime.service_name == options.service_name
                 && options
@@ -157,6 +158,6 @@ pub fn init(mut options: InitOptions) -> Result<ObservationGuard> {
     #[cfg(not(any(feature = "local", feature = "otlp")))]
     let dispatcher = super::Dispatcher::default();
     let runtime = Arc::new(AgentOTel::new(options.service_name, instance, dispatcher));
-    *registry = Arc::downgrade(&runtime);
+    registry.legacy = Arc::downgrade(&runtime);
     Ok(ObservationGuard(Some(runtime)))
 }

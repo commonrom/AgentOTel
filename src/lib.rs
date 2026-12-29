@@ -1,4 +1,5 @@
-//! Shared observability: declare instruments here, not in each application.
+//! Shared observability. The optional `topics` API uses application declarations.
+//! The following examples describe the default, adapter-based API.
 //! The host calls `init` once and keeps its guard alive while handling requests.
 //!
 //! # Signal boundaries
@@ -44,3 +45,14 @@ pub use catalog::{
 mod runtime;
 #[cfg(feature = "runtime")]
 pub use runtime::*;
+
+#[cfg(any(feature = "runtime", feature = "topics"))]
+mod identity;
+#[cfg(any(feature = "runtime", feature = "topics"))]
+mod level;
+#[cfg(any(feature = "runtime", feature = "topics"))]
+pub use level::LogEntry;
+#[cfg(any(feature = "runtime", feature = "topics"))]
+mod process;
+#[cfg(feature = "topics")]
+pub mod topics;

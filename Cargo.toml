@@ -8,6 +8,8 @@ publish = false
 
 [features]
 default = ["local", "otlp"]
+# Explicit instrumentation without a transport, worker or exporter.
+topics = ["dep:anyhow", "dep:opentelemetry", "dep:opentelemetry_sdk", "dep:uuid"]
 directives = ["local", "dep:tracing", "dep:tracing-subscriber"]
 runtime = ["dep:http", "dep:serde_json", "dep:anyhow", "dep:opentelemetry", "dep:opentelemetry_sdk", "dep:uuid"]
 local = ["runtime", "dep:chrono", "dep:serde_json"]
@@ -39,3 +41,7 @@ tokio = { version = "1", features = ["macros", "rt"] }
 [[example]]
 name = "turn"
 required-features = ["local"]
+
+[[example]]
+name = "topics"
+required-features = ["topics"]

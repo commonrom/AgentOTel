@@ -1,24 +1,8 @@
 use crate::runtime::{Attributes, Record, RequestContext, Signal, dispatcher::Dispatcher, now_ns};
+use crate::{AttributeValue, LogEntry, level::LogTarget};
 use std::sync::Arc;
 
-#[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord)]
-pub enum Level {
-    Debug,
-    Info,
-    Warn,
-    Error,
-}
-
-impl Level {
-    pub fn as_str(self) -> &'static str {
-        match self {
-            Self::Debug => "DEBUG",
-            Self::Info => "INFO",
-            Self::Warn => "WARN",
-            Self::Error => "ERROR",
-        }
-    }
-}
+pub use crate::level::Level;
 
 /// Inside an instrumented scope, ordinary log calls inherit the current span.
 pub struct Logger {
@@ -50,6 +34,24 @@ impl Logger {
     level_methods!(warn, warn_with, Warn);
     level_methods!(error, error_with, Error);
 
+    /// Build one log entry without changing the logger or its context.
+    pub fn attr(&self, key: &str, value: impl Into<AttributeValue>) -> LogEntry<'_, Attributes> {
+        LogEntry {
+            logger: self,
+            attrs: Attributes::new(),
+        }
+        .attr(key, value)
+    }
+}
+
+impl LogEntry<'_, Attributes> {
+    pub fn attr(mut self, key: &str, value: impl Into<AttributeValue>) -> Self {
+        self.attrs.insert(key, value);
+        self
+    }
+}
+
+impl LogTarget<Attributes> for Logger {
     fn emit(&self, level: Level, message: String, mut attributes: Attributes) {
         let ctx = self.context.clone().or_else(RequestContext::current);
         if let Some(id) = ctx.as_ref().and_then(RequestContext::session_id) {
