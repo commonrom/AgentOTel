@@ -1,6 +1,6 @@
 use super::log_format::{self, Formatter, Line};
 use crate::runtime::{
-    Level, Record, Signal,
+    Item, Level, Record, Signal,
     dispatcher::{Adapter, Subscription},
 };
 use anyhow::{Result, bail};
@@ -36,7 +36,7 @@ impl LocalLogAdapter {
 
 impl Adapter for LocalLogAdapter {
     fn subscription(&self) -> Subscription {
-        Box::new(|signal, _| matches!(signal, Signal::Log { level, .. } if *level >= Level::Info))
+        Box::new(|signal, _| matches!(signal, Item::Log { level, .. } if level >= Level::Info))
     }
     fn deliver(&mut self, record: &Record) -> Result<()> {
         let Signal::Log {

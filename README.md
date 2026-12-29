@@ -101,6 +101,20 @@ server.in_scope(|| otel.log.info("handling request"));
 - 全量平台可设置 `CODEAGENT_OTEL_HEADERS`（JSON 字符串映射）或 `CODEAGENT_OTEL_HEADERS_FILE`，以及 `CODEAGENT_OTEL_AUTH_TOKEN`（Bearer）、`CODEAGENT_OTEL_CA_FILE`（PEM）。全量平台的三个信号共用上述设置，请只配置同一信任域内的地址。模型平台使用独立的 `CODEAGENT_OTEL_MODEL_` 前缀，不继承全量平台的凭据。
 - 结构化属性会遮盖部分常见敏感键。**自由文本、资源名称和任意业务字段不保证脱敏**；不要传入密钥、原始请求或用户内容。
 
+## 查看本地订阅
+
+`metrics::ALL`、`traces::ALL` 和 `spans::ALL` 是声明目录。`subscribers_for` 对示例执行与真实投递相同的只读匹配，**不入队、写文件或发起网络请求**。未安装的 Adapter 不会出现在结果中；匹配不代表最终投递成功。
+
+```rust
+use agent_otel::{Item, Level};
+let attrs = Attributes::new();
+for metric in metrics::ALL {
+    println!("{} → {:?}", metric.name(), otel.subscribers_for(Item::Metric(*metric), &attrs));
+}
+let info = Item::Log { level: Level::Info, message: "ready" };
+println!("INFO → {:?}", otel.subscribers_for(info, &attrs));
+```
+
 ## 扩展与验证
 
 1. 在 [catalog.rs](src/catalog.rs) 声明 Metric、Trace 或 Span；宏生成常量及 `metrics::ALL`、`traces::ALL`、`spans::ALL`。日志不经过目录。

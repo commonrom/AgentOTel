@@ -47,6 +47,43 @@ async fn host() -> Result<()> {
     }
     let otel = result?;
     assert_eq!(otel.service_name(), "env-host");
+    use agent_otel::{Item, Level};
+    let preview = |item| otel.subscribers_for(item, &Attributes::new());
+    if case == "all" {
+        assert_eq!(
+            preview(Item::Metric(metrics::MODEL_TOKENS.descriptor())),
+            ["otlp", "model-metrics"]
+        );
+        assert_eq!(
+            preview(Item::Metric(metrics::QUEUE_DEPTH.descriptor())),
+            ["otlp"]
+        );
+        assert_eq!(preview(Item::Trace(traces::AGENT_TURN)), ["otlp"]);
+        assert_eq!(preview(Item::Span(spans::MODEL_CALL)), ["otlp"]);
+        assert_eq!(
+            preview(Item::Log {
+                level: Level::Debug,
+                message: "x"
+            }),
+            ["otlp"]
+        );
+        #[cfg(feature = "local")]
+        assert_eq!(
+            preview(Item::Log {
+                level: Level::Warn,
+                message: "x"
+            }),
+            ["otlp", "local-log"]
+        );
+    } else {
+        assert!(preview(Item::Trace(traces::AGENT_TURN)).is_empty());
+        assert!(preview(Item::Metric(metrics::QUEUE_DEPTH.descriptor())).is_empty());
+    }
+    assert!(
+        otel.diagnostics()
+            .iter()
+            .all(|d| d.delivered == 0 && d.failed == 0 && d.dropped == 0)
+    );
     let carrier: HashMap<_, _> = [
         (
             headers::TRACEPARENT.into(),

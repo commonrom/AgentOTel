@@ -1,4 +1,4 @@
-use super::{Adapter, Dispatcher, Subscription};
+use super::{Adapter, Dispatcher, Item, Subscription};
 use crate::runtime::{Level, Record, Signal, metrics};
 use anyhow::{Result, bail};
 use std::sync::{Arc, Mutex, mpsc};
@@ -6,11 +6,11 @@ use std::sync::{Arc, Mutex, mpsc};
 #[derive(Clone)]
 struct Capture {
     records: Arc<Mutex<Vec<String>>>,
-    subscription: fn(&Signal, &crate::Attributes) -> bool,
+    subscription: fn(Item<'_>, &crate::Attributes) -> bool,
 }
 
 impl Capture {
-    fn new(subscription: fn(&Signal, &crate::Attributes) -> bool) -> Self {
+    fn new(subscription: fn(Item<'_>, &crate::Attributes) -> bool) -> Self {
         Self {
             records: Arc::default(),
             subscription,
@@ -51,12 +51,8 @@ fn three_subscribers_can_share_20_out_of_99_without_first_match_winning() -> Res
     let mut dispatcher = Dispatcher::default();
     let names: Vec<_> = (1..=99).map(|i| format!("event.{i:02}")).collect();
     let a = Capture::new(|_, _| true);
-    let b = Capture::new(
-        |s, _| matches!(s, Signal::Log { message, .. } if message.as_str() <= "event.50"),
-    );
-    let c = Capture::new(
-        |s, _| matches!(s, Signal::Log { message, .. } if message.as_str() <= "event.20"),
-    );
+    let b = Capture::new(|s, _| matches!(s, Item::Log { message, .. } if message <= "event.50"));
+    let c = Capture::new(|s, _| matches!(s, Item::Log { message, .. } if message <= "event.20"));
     dispatcher.register("A", a.clone())?;
     dispatcher.register("B", b.clone())?;
     dispatcher.register("C", c.clone())?;
@@ -75,11 +71,13 @@ fn same_name_different_signals_and_empty_subscription_do_not_leak() -> Result<()
     let mut dispatcher = Dispatcher::default();
     dispatcher.register(
         "B",
-        Capture::new(|s, _| matches!(s, Signal::Log { message, .. } if message == "model.latency")),
+        Capture::new(|s, _| matches!(s, Item::Log { message, .. } if message == "model.latency")),
     )?;
     dispatcher.register(
         "C",
-        Capture::new(|s, _| matches!(s, Signal::Metric { metric, .. } if *metric == metrics::MODEL_LATENCY.def)),
+        Capture::new(
+            |s, _| matches!(s, Item::Metric(metric) if metric == metrics::MODEL_LATENCY.def),
+        ),
     )?;
     dispatcher.register("none", Capture::new(|_, _| false))?;
     dispatcher.publish(log("model.latency"));
@@ -143,7 +141,7 @@ fn full_queue_does_not_block_other_routes() -> Result<()> {
     }
     let (release, blocked) = mpsc::channel();
     let mut dispatcher = Dispatcher::default();
-    let fast = Capture::new(|s, _| matches!(s, Signal::Log { message, .. } if message == "last"));
+    let fast = Capture::new(|s, _| matches!(s, Item::Log { message, .. } if message == "last"));
     dispatcher.register("slow", BlockOnce(Some(blocked)))?;
     dispatcher.register("fast", fast.clone())?;
     for _ in 0..130 {
@@ -163,7 +161,7 @@ fn subscription_can_match_typed_attributes_without_filtering_other_subscribers()
     let mut dispatcher = Dispatcher::default();
     let all = Capture::new(|_, _| true);
     let misses = Capture::new(|signal, attrs| {
-        matches!(signal, Signal::Log { .. })
+        matches!(signal, Item::Log { .. })
             && attrs.get("cache.hit") == Some(&AttributeValue::Bool(false))
     });
     dispatcher.register("all", all.clone())?;
@@ -201,7 +199,7 @@ fn explicit_end_and_early_return_publish_each_span_once_with_its_final_attribute
     }
     let mut dispatcher = Dispatcher::default();
     let failures = Capture::new(|signal, attrs| {
-        matches!(signal, Signal::Span { .. })
+        matches!(signal, Item::Span(_) | Item::Trace(_))
             && attrs.get("ok") == Some(&AttributeValue::Bool(false))
     });
     dispatcher.register("failures", failures.clone())?;
@@ -212,5 +210,61 @@ fn explicit_end_and_early_return_publish_each_span_once_with_its_final_attribute
         *failures.records.lock().unwrap(),
         ["model.call", "agent.turn"]
     );
+    Ok(())
+}
+
+#[test]
+fn disjoint_shelf_50_30_19_matches_preview_without_writes_or_replay() -> Result<()> {
+    let mut dispatcher = Dispatcher::default();
+    let a = Capture::new(|s, _| matches!(s,Item::Log{message,..} if message<="event.50"));
+    let b = Capture::new(
+        |s, _| matches!(s,Item::Log{message,..} if message>"event.50" && message<="event.80"),
+    );
+    let c = Capture::new(|s, _| matches!(s,Item::Log{message,..} if message>"event.80"));
+    for (name, subscriber) in [("A", &a), ("B", &b), ("C", &c)] {
+        dispatcher.register(name, subscriber.clone())?;
+    }
+    assert!(dispatcher.register("A", c.clone()).is_err());
+    let names: Vec<_> = (1..=99).map(|i| format!("event.{i:02}")).collect();
+    for (i, name) in names.iter().enumerate() {
+        let recipients = dispatcher.preview(
+            Item::Log {
+                level: Level::Info,
+                message: name,
+            },
+            &Default::default(),
+        );
+        assert_eq!(
+            recipients,
+            [match i {
+                0..50 => "A",
+                50..80 => "B",
+                _ => "C",
+            }]
+        );
+    }
+    for name in &names {
+        dispatcher.publish(log(name));
+    }
+    assert_eq!(dispatcher.finish()?, [("A", 50), ("B", 30), ("C", 19)]);
+    assert_eq!(*a.records.lock().unwrap(), names[..50]);
+    assert_eq!(*b.records.lock().unwrap(), names[50..80]);
+    assert_eq!(*c.records.lock().unwrap(), names[80..]);
+    Ok(())
+}
+
+#[test]
+fn subscription_inspects_typed_operations_not_just_signal_classes() -> Result<()> {
+    let mut dispatcher = Dispatcher::default();
+    let tools = Capture::new(|item, _| item == Item::Span(crate::spans::TOOL_CALL));
+    dispatcher.register("tools", tools.clone())?;
+    let host = crate::AgentOTel::new("test".into(), "node".into(), dispatcher);
+    let turn = host.trace.start(crate::traces::AGENT_TURN);
+    turn.start_span(crate::spans::MODEL_CALL).end();
+    turn.start_span(crate::spans::TOOL_CALL).end();
+    turn.end();
+    host.log.info("tool.call");
+    assert_eq!(host.finish()?, [("tools", 1)]);
+    assert_eq!(*tools.records.lock().unwrap(), ["tool.call"]);
     Ok(())
 }

@@ -10,13 +10,42 @@ use std::{
     time::{Duration, Instant},
 };
 
-use crate::runtime::{Attributes, Record, Signal};
+use crate::runtime::{Attributes, Level, MetricDef, Operation, Record, Signal, SpanDef, TraceDef};
+
+/// The exact read-only view used by subscriptions. No serialization or I/O.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum Item<'a> {
+    Log { level: Level, message: &'a str },
+    Metric(MetricDef),
+    Trace(TraceDef),
+    Span(SpanDef),
+}
+
+impl<'a> From<&'a Signal> for Item<'a> {
+    fn from(signal: &'a Signal) -> Self {
+        match signal {
+            Signal::Log { level, message, .. } => Self::Log {
+                level: *level,
+                message,
+            },
+            Signal::Metric { metric, .. } => Self::Metric(*metric),
+            Signal::Span {
+                operation: Operation::Root(root),
+                ..
+            } => Self::Trace(*root),
+            Signal::Span {
+                operation: Operation::Child(child),
+                ..
+            } => Self::Span(*child),
+        }
+    }
+}
 
 #[cfg(test)]
 mod tests;
 
 // Read once at registration. Matching runs before the record goes to a worker.
-pub(super) type Subscription = Box<dyn Fn(&Signal, &Attributes) -> bool + Send + Sync>;
+pub(super) type Subscription = Box<dyn Fn(Item<'_>, &Attributes) -> bool + Send + Sync>;
 
 /// The dispatcher invokes `deliver` only for records accepted by this subscription.
 /// A write failure must return an error, not stop another adapter or change its data.
@@ -120,21 +149,35 @@ impl Dispatcher {
             .collect()
     }
 
+    fn matches<'a>(
+        &'a self,
+        item: Item<'a>,
+        attrs: &'a Attributes,
+    ) -> impl Iterator<Item = &'a Route> {
+        self.routes
+            .iter()
+            .filter(move |r| (r.subscription)(item, attrs))
+    }
+    fn enrich(&self, item: Item<'_>, attrs: &mut Attributes) {
+        if !matches!(item, Item::Metric(_)) {
+            attrs.insert("journey_id", self.journey_id.clone());
+        }
+    }
+    pub(super) fn preview(&self, item: Item<'_>, attrs: &Attributes) -> Vec<&'static str> {
+        let mut attrs = attrs.clone();
+        self.enrich(item, &mut attrs);
+        self.matches(item, &attrs).map(|r| r.id).collect()
+    }
+
     /// Non-exclusive fan-out. A full or closed queue does not stop the other routes.
     pub(super) fn publish(&self, mut record: Record) {
         if self.routes.is_empty() {
             return;
         }
-        if !matches!(record.signal, Signal::Metric { .. }) {
-            record
-                .attributes
-                .insert("journey_id", self.journey_id.clone());
-        }
+        self.enrich(Item::from(&record.signal), &mut record.attributes);
         let record = Arc::new(record);
-        for route in &self.routes {
-            if (route.subscription)(&record.signal, &record.attributes)
-                && route.queue.try_send(record.clone()).is_err()
-            {
+        for route in self.matches(Item::from(&record.signal), &record.attributes) {
+            if route.queue.try_send(record.clone()).is_err() {
                 route.rejected.fetch_add(1, Ordering::Relaxed);
             }
         }

@@ -15,8 +15,8 @@ mod span;
 use crate::metrics;
 use crate::{AttributeValue, Attributes, MetricDef, SpanDef, TraceDef};
 use anyhow::Result;
-pub use dispatcher::AdapterStats;
 use dispatcher::Dispatcher;
+pub use dispatcher::{AdapterStats, Item};
 pub use lifecycle::{InitOptions, InitOptionsBuilder, ObservationGuard, global, init};
 pub use log::{Level, Logger};
 pub use metric::{DURATION_BOUNDS_MS, Distribution, MetricValue, Metrics, Snapshot, Timer};
@@ -115,6 +115,11 @@ impl AgentOTel {
     }
     pub fn journey_id(&self) -> &str {
         &self.dispatcher.journey_id
+    }
+    /// Match an example against installed subscriptions without creating or queuing a record.
+    /// A match expresses interest, not a guarantee of delivery when a queue is full.
+    pub fn subscribers_for(&self, item: Item<'_>, attributes: &Attributes) -> Vec<&'static str> {
+        self.dispatcher.preview(item, attributes)
     }
     pub fn diagnostics(&self) -> Vec<AdapterStats> {
         self.dispatcher.diagnostics()

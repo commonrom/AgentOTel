@@ -1,6 +1,6 @@
 use super::OtlpExporter;
 use crate::runtime::{
-    Record, Signal,
+    Item, Record,
     dispatcher::{Adapter, Subscription},
 };
 use anyhow::Result;
@@ -14,9 +14,9 @@ impl Adapter for FullOtlpAdapter {
         let traces = destinations.traces.is_some();
         let metrics = destinations.metrics.is_some();
         Box::new(move |signal, _| match signal {
-            Signal::Log { .. } => logs,
-            Signal::Span { .. } => traces,
-            Signal::Metric { .. } => metrics,
+            Item::Log { .. } => logs,
+            Item::Span(_) | Item::Trace(_) => traces,
+            Item::Metric(_) => metrics,
         })
     }
     fn deliver(&mut self, record: &Record) -> Result<()> {
