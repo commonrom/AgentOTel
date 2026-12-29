@@ -10,12 +10,16 @@ Rust 进程内可观测组件。业务代码只负责记录发生了什么；每
 
 启用 `default-features = false, features = ["topics"]` 使用 `agent_otel::topics`。业务在自己的仓库声明 Trace、Span 和指标，初始化时注册订阅。没有内置消费方、队列或隐式当前 Span。**由业务在发布前脱敏**。下方的默认 Adapter API 继续兼容，两个入口不能在同一进程同时初始化。
 
+`traces::RUN` 声明新 Trace 的根操作。`otel.new` 直接返回唯一的根 Span，无需再声明同名的 `SpanDef`。根和子操作都使用 `Span`。
+
 ```rust
-let ctx = otel.new(trace::RUN).start(span::REQUEST)?;
+let ctx = otel.new(traces::RUN)?;
 ctx.log
     .attr("user", mask_user_name(user))
     .attr("account", mask_account(account))
     .info("用户登录");
+let lookup = ctx.start(spans::LOOKUP)?;
+lookup.end();
 ctx.end();
 ```
 

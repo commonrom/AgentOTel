@@ -9,7 +9,6 @@ use std::sync::{
 // A production host owns one process runtime. Give each test an independent lifetime.
 static TEST_PROCESS: Mutex<()> = Mutex::new(());
 const RUN: TraceDef = TraceDef::new("demo.run");
-const ROOT: SpanDef = SpanDef::new("demo.root");
 const STEP: SpanDef = SpanDef::new("demo.step").kind(SpanKind::Client);
 const CALLS: Counter = Counter::new("demo.calls", "{call}", &["result"]);
 const LOAD: Gauge = Gauge::new("other.load", "1", &[]);
@@ -31,7 +30,6 @@ impl Capture {
 fn builder() -> Result<Builder> {
     let mut b = Builder::new("example");
     b.register(RUN)?;
-    b.register(ROOT)?;
     b.register(STEP)?;
     b.register(CALLS)?;
     b.register(LOAD)?;
@@ -43,6 +41,8 @@ fn builder() -> Result<Builder> {
 fn declarations_are_frozen_qualified_and_checked_before_publication() -> Result<()> {
     let _guard = TEST_PROCESS.lock().unwrap();
     let mut b = builder()?;
+    b.register(RUN)?;
+    assert!(b.register(RUN.kind(SpanKind::Server)).is_err());
     b.register(STEP)?;
     b.register(CALLS)?;
     b.register(SpanDef::new("other.step"))?;
@@ -77,9 +77,10 @@ fn declarations_are_frozen_qualified_and_checked_before_publication() -> Result<
     }
     b.subscribe("*", Filter::all(), events.clone())?;
     let otel = b.init()?;
-    assert_eq!(otel.catalog().iter().count(), 7);
-    assert!(otel.new(TraceDef::new("bad.trace")).start(ROOT).is_err());
-    assert!(otel.new(RUN).start(SpanDef::new("demo.step")).is_err());
+    assert_eq!(otel.catalog().iter().count(), 6);
+    assert!(otel.new(TraceDef::new("bad.trace")).is_err());
+    assert!(otel.new(TraceDef::new("demo.step")).is_err());
+    assert!(otel.new(RUN.kind(SpanKind::Server)).is_err());
     assert!(otel.metric.attr("user", "x").counter(CALLS, 1).is_err());
     assert!(
         otel.metric
@@ -90,6 +91,99 @@ fn declarations_are_frozen_qualified_and_checked_before_publication() -> Result<
     assert!(events.take().is_empty());
     otel.metric.histogram(TIME, 3.5)?;
     assert_eq!(events.take().len(), 1);
+    let root = otel.new(RUN)?;
+    assert!(root.start(SpanDef::new("demo.step")).is_err());
+    assert!(root.start(SpanDef::new("demo.run")).is_err());
+    assert!(events.take().is_empty());
+    Ok(())
+}
+
+#[test]
+fn one_root_across_processes() -> Result<()> {
+    let _guard = TEST_PROCESS.lock().unwrap();
+    let events = Capture::default();
+    const WIRE: &str = "AGENT_OTEL_TEST_TRACEPARENT";
+    if let Ok(wire) = std::env::var(WIRE) {
+        // The receiving process has no root declaration and cannot create one by accident.
+        const HANDLE: SpanDef = SpanDef::new("demo.handle").kind(SpanKind::Server);
+        let mut b = Builder::new("receiver");
+        b.register(HANDLE)?;
+        b.subscribe("*", Filter::all(), events.clone())?;
+        let otel = b.init()?;
+        let parent = otel.context.init(&wire, None).unwrap();
+        assert!(parent.identity().is_remote());
+        let server = parent.start(HANDLE)?;
+        assert_eq!(server.identity().trace_id(), parent.identity().trace_id());
+        assert_ne!(server.identity().span_id(), parent.identity().span_id());
+        server.end();
+        let records = events.take();
+        assert_eq!(records.len(), 1);
+        let Signal::Span {
+            parent_id: Some(id),
+            ..
+        } = &records[0].signal
+        else {
+            panic!("the receiver must emit a child span");
+        };
+        // Report the subscriber's observed IDs, not the input carrier.
+        let trace_id = records[0].context.as_ref().unwrap().trace_id();
+        println!("continued {trace_id} parent {id}");
+        return Ok(());
+    }
+
+    const INBOUND: TraceDef = TraceDef::new("demo.inbound").kind(SpanKind::Server);
+    let mut b = Builder::new("origin");
+    b.register(INBOUND)?;
+    b.register(STEP)?;
+    b.subscribe("*", Filter::all(), events.clone())?;
+    let otel = b.init()?;
+    let root = otel.new(INBOUND)?;
+    let client = root.start(STEP)?;
+    let wire = client.propagation().traceparent;
+    let output = std::process::Command::new(std::env::current_exe()?)
+        .args(["--exact", "one_root_across_processes", "--nocapture"])
+        .env(WIRE, &wire)
+        .output()?;
+    assert!(output.status.success(), "{output:?}");
+    let expected = format!(
+        "continued {} parent {}",
+        root.identity().trace_id(),
+        client.identity().span_id()
+    );
+    assert!(String::from_utf8(output.stdout)?.contains(&expected));
+    client.end();
+    let parent = root.context();
+    root.end();
+    parent.start(STEP)?.end(); // A late sibling is still a child, not another root.
+
+    let records = events.take();
+    assert_eq!(records.len(), 3);
+    let mut roots = 0;
+    for r in records {
+        assert_eq!(
+            r.context.as_ref().unwrap().trace_id(),
+            parent.identity().trace_id()
+        );
+        match &r.signal {
+            Signal::Span {
+                definition,
+                parent_id: None,
+                ..
+            } => {
+                roots += 1;
+                assert_eq!(definition.name, "demo.inbound");
+                assert_eq!(definition.kind, SpanKind::Server);
+                assert_eq!(r.topic, "spans.demo.inbound");
+                assert_eq!(r.context.as_ref(), Some(parent.identity()));
+            }
+            Signal::Span {
+                parent_id: Some(id),
+                ..
+            } => assert_eq!(*id, parent.identity().span_id()),
+            _ => panic!("a root must not produce an extra signal"),
+        }
+    }
+    assert_eq!(roots, 1);
     Ok(())
 }
 
@@ -100,7 +194,8 @@ fn log_attrs_publish_at_the_terminal_call_only_and_do_not_leak() -> Result<()> {
     let events = Capture::default();
     b.subscribe("logs", Filter::all(), events.clone())?;
     let otel = b.init()?;
-    let ctx = otel.new(RUN).attr("batch", 7).start(ROOT)?;
+    let mut ctx = otel.new(RUN)?;
+    ctx.set_attribute("batch", 7);
     let pending = ctx.log.attr("user", "***").attr("account", "***5");
     drop(ctx.log.attr("unused", true));
     assert!(events.take().is_empty());
@@ -147,7 +242,7 @@ fn topic_first_then_short_circuit_and_shared_non_exclusive_handoff() -> Result<(
     b.subscribe("metrics.demo.calls", Filter::all(), exact.clone())?;
     let otel = b.init()?;
     otel.log.info("info");
-    let ctx = otel.new(RUN).start(ROOT)?;
+    let ctx = otel.new(RUN)?;
     ctx.log.warn("warn");
     ctx.metric.attr("result", "ok").counter(CALLS, 1)?;
     otel.metric.gauge(LOAD, 0.25)?;
@@ -164,7 +259,7 @@ fn topic_first_then_short_circuit_and_shared_non_exclusive_handoff() -> Result<(
     assert_eq!(items[2].attributes.len(), 1);
     assert!(items[3].context.is_none());
     assert!(
-        matches!(&items[4].signal, Signal::Span {definition, parent_id: None, ..} if definition == &ROOT)
+        matches!(&items[4].signal, Signal::Span {definition, parent_id: None, ..} if definition == RUN.root())
     );
     Ok(())
 }
@@ -176,8 +271,8 @@ fn snapshots_cross_tasks_without_extending_or_reending_parent() -> Result<()> {
     let events = Capture::default();
     b.subscribe("*", Filter::all(), events.clone())?;
     let otel = b.init()?;
-    let first = otel.new(RUN).attr("index", 1).start(ROOT)?;
-    let second = otel.new(RUN).start(ROOT)?;
+    let first = otel.new(RUN)?;
+    let second = otel.new(RUN)?;
     let parents = [first.context(), second.context()];
     assert_ne!(first.identity().trace_id(), second.identity().trace_id());
     first.end();
@@ -227,7 +322,7 @@ fn propagation_is_independent_of_subscribers_sampling_and_journeys() -> Result<(
     let _guard = TEST_PROCESS.lock().unwrap();
     let (journey, wire, identity) = {
         let otel = builder()?.init()?; // no subscribers
-        let ctx = otel.new(RUN).start(ROOT)?;
+        let ctx = otel.new(RUN)?;
         (
             otel.resource().journey_id,
             ctx.propagation(),
@@ -287,7 +382,7 @@ fn failing_handoffs_do_not_stop_fanout_and_shutdown_follows_last_lease() -> Resu
     b.subscribe("logs", Filter::all(), Notify(calls.clone()))?;
     b.subscribe("logs", Filter::all(), events.clone())?;
     let otel = b.init()?;
-    let ctx = otel.new(RUN).start(ROOT)?;
+    let ctx = otel.new(RUN)?;
     drop(otel);
     assert!(builder()?.init().is_err());
     ctx.log.info("survived");

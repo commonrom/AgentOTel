@@ -57,12 +57,17 @@ impl Context {
     }
     fn child(&self) -> SpanBuilder {
         SpanBuilder {
-            publisher: self.publisher.clone(),
-            trace: self.trace,
-            parent: Some(self.identity.clone()),
+            parent: self.clone(),
             attrs: Attributes::new(),
         }
     }
+    /// Start a child, even if the original parent operation has ended.
+    /// ```compile_fail
+    /// # use agent_otel::topics::{Span, TraceDef};
+    /// # fn wrong(root: &Span) {
+    /// root.start(TraceDef::new("demo.run"));
+    /// # }
+    /// ```
     pub fn start(&self, def: SpanDef) -> Result<Span> {
         self.child().start(def)
     }
@@ -71,23 +76,14 @@ impl Context {
     }
 }
 
-#[must_use = "start a span to publish the operation"]
+/// A pending child always has a parent. Only `AgentOTel::new` creates a root.
+#[must_use = "start a child span to publish the operation"]
 pub struct SpanBuilder {
-    publisher: Arc<Publisher>,
-    trace: Option<TraceDef>,
-    parent: Option<SpanContext>,
+    parent: Context,
     attrs: Attributes,
 }
 
 impl SpanBuilder {
-    pub(super) fn root(publisher: Arc<Publisher>, trace: TraceDef) -> Self {
-        Self {
-            publisher,
-            trace: Some(trace),
-            parent: None,
-            attrs: Attributes::new(),
-        }
-    }
     pub fn attr(mut self, key: &str, value: impl Into<AttributeValue>) -> Self {
         self.attrs.insert(key.to_owned(), value.into());
         self
@@ -107,28 +103,18 @@ impl SpanBuilder {
     /// # }
     /// ```
     pub fn start(self, def: SpanDef) -> Result<Span> {
-        if self.parent.is_none()
-            && let Some(trace) = self.trace
-        {
-            self.publisher.catalog.check(trace.into())?;
-        }
-        self.publisher.catalog.check(def.clone().into())?;
+        self.parent.publisher.catalog.check(def.clone().into())?;
+        let parent = self.parent.identity;
         let context = Context {
-            publisher: self.publisher,
-            trace: self.trace,
-            identity: identity::new_span(self.parent.as_ref()),
+            identity: identity::new_span(Some(&parent)),
+            ..self.parent
         };
-        let (log, metric) = super::signals::handles(&context.publisher, Some(&context));
-        Ok(Span {
-            log,
-            metric,
+        Ok(Span::begin(
             context,
             def,
-            parent_id: self.parent.as_ref().map(SpanContext::span_id),
-            attrs: self.attrs,
-            start: SystemTime::now(),
-            timer: Instant::now(),
-        })
+            Some(parent.span_id()),
+            self.attrs,
+        ))
     }
 }
 
@@ -153,6 +139,31 @@ impl Deref for Span {
 }
 
 impl Span {
+    pub(super) fn root(publisher: Arc<Publisher>, trace: TraceDef) -> Result<Self> {
+        publisher.catalog.check(trace.clone().into())?;
+        let def = trace.root().clone();
+        let context = Context {
+            publisher,
+            trace: Some(trace),
+            identity: identity::new_span(None),
+        };
+        Ok(Self::begin(context, def, None, Attributes::new()))
+    }
+
+    fn begin(context: Context, def: SpanDef, parent_id: Option<SpanId>, attrs: Attributes) -> Self {
+        let (log, metric) = super::signals::handles(&context.publisher, Some(&context));
+        Self {
+            log,
+            metric,
+            context,
+            def,
+            parent_id,
+            attrs,
+            start: SystemTime::now(),
+            timer: Instant::now(),
+        }
+    }
+
     pub fn context(&self) -> Context {
         self.context.clone()
     }

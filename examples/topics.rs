@@ -4,13 +4,12 @@ use agent_otel::topics::{
 };
 use std::sync::Arc;
 
-mod trace {
+mod traces {
     use super::*;
     pub const RUN: TraceDef = TraceDef::new("demo.run");
 }
-mod span {
+mod spans {
     use super::*;
-    pub const REQUEST: SpanDef = SpanDef::new("demo.request");
     pub const LOOKUP: SpanDef = SpanDef::new("demo.lookup").kind(SpanKind::Client);
 }
 mod metric {
@@ -29,9 +28,8 @@ fn mask_account(account: &str) -> String {
 
 fn main() -> anyhow::Result<()> {
     let mut builder = Builder::new("demo");
-    builder.register(trace::RUN)?;
-    builder.register(span::REQUEST)?;
-    builder.register(span::LOOKUP)?;
+    builder.register(traces::RUN)?;
+    builder.register(spans::LOOKUP)?;
     builder.register(metric::CALLS)?;
     builder.subscribe("*", Filter::all(), |r: Arc<Record>| {
         println!("all: {} {:?} {:?}", r.topic, r.signal, r.attributes)
@@ -63,13 +61,14 @@ fn main() -> anyhow::Result<()> {
 
     let otel = builder.init()?;
     otel.log.info("ready");
-    let ctx = otel.new(trace::RUN).attr("batch", 7).start(span::REQUEST)?;
+    let mut ctx = otel.new(traces::RUN)?;
+    ctx.set_attribute("batch", 7);
     let (user, account) = ("example", "12345");
     ctx.log
         .attr("user", mask_user_name(user))
         .attr("account", mask_account(account))
         .info("用户登录");
-    let lookup = ctx.start(span::LOOKUP)?;
+    let lookup = ctx.start(spans::LOOKUP)?;
     lookup.log.attr("attempt", 1).warn("cache miss");
     lookup
         .metric

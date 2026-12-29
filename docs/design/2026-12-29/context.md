@@ -13,29 +13,45 @@
 
 同一 Session 的两轮交互使用两条 Trace。一次交互可以横跨多个 Journey。独立后台任务另起 Trace；必要时用 Link 表达因果关系。
 
+## 一条 Trace，一个根 Span
+
+按 OpenTelemetry [Span Creation](https://opentelemetry.io/docs/specs/otel/trace/api/#span-creation)，Trace 是按父子关系组织的 Span 树。每条 Trace 只有一个无父节点的根 Span。新根生成新的 Trace ID；子节点沿用父节点的 Trace ID，生成自己的 Span ID。唯一性针对整条 Trace，不是每个服务各有一个根。
+
+`traces::RUN` 是应用用 `TraceDef` 声明的根操作。调用 `otel.new(traces::RUN)?` 立即得到可以打日志的 `Span`，无需再调用一次 `start` 或重复注册一个根 `SpanDef`。再次调用 `new` 则是另一条 Trace。根和子操作在运行时都是 `Span`，普通业务函数可以接收 `&Span`。
+
+```text
+demo.run       根，进程 A，无父节点
+└─ demo.lookup 子，进程 A，父节点是 demo.run
+   └─ demo.handle 子，进程 B，父节点是 demo.lookup
+```
+
+进程 B 从合法的传播字段恢复 `demo.lookup` 的身份，再创建 `demo.handle`。它不需要注册 `traces::RUN`，也不调用 `otel.new`。即使某个订阅方只收到 `demo.handle`，它也不是根。
+
 ## 入口与所有权
 
 | 意图 | 建议调用 | 产生的记录或权限 |
 |---|---|---|
 | 进程级日志 | `otel.log.info(...)` | 只有本地关联信息，不从环境补 Trace ID |
-| 开始新链路 | `otel.new(trace::RUN).start(span::REQUEST)?` | 一个根 Span 和唯一结束权限 |
+| 开始新链路 | `otel.new(traces::RUN)?` | 新 Trace ID、根 Span ID 和根操作的唯一结束权限 |
 | 从外部恢复父上下文 | `otel.context.init(&traceparent, state)` | 仅校验、绑定本地运行时；不创建 Span、不发记录 |
 | 已有上下文 | 借用 `ctx` 或复制身份快照 | 不再次 `init`，不复制结束权限 |
-| 创建子操作 | `ctx.start(span::LOOKUP)?` | 新 Span ID，继承 Trace ID，以 `ctx` 所指操作为父 |
+| 创建子操作 | `ctx.start(spans::LOOKUP)?` | 新 Span ID，继承 Trace ID，以 `ctx` 所指操作为父 |
 | 写关联日志 | `ctx.log.attr("key", value).info(message)` | 在生成记录时固定身份，不等投递时再查询 |
 | 观测数值 | `otel.metric.*` 或 `ctx.metric.*` | 维度仍受指标声明约束，不自动加入各种 ID |
 | 结束本地操作 | `ctx.end()` | 一次完成；错误、取消和离开作用域由 Drop 兜底 |
 
-`Span` 拥有本地操作的写入和结束权限；`ctx.context()` 返回可复制的 `Context`，没有 `end` 或 `set_attribute`。结束父操作不会结束子操作。`Context` 持有发布器，可在父节点结束后交给异步任务使用；只需跨进程传递身份时改用 `propagation()`，避免持有运行时。`start` 和指标调用返回的错误仅涉及声明或数据校验，不表示消费失败。
+`Span` 拥有本地操作的写入和结束权限；`ctx.context()` 返回可复制的 `Context`，没有 `end` 或 `set_attribute`。按 [End](https://opentelemetry.io/docs/specs/otel/trace/api/#end) 语义，结束父操作不会结束子操作。`Context` 持有发布器，可在父节点结束后交给异步任务使用；只需跨进程传递身份时改用 `propagation()`，避免持有运行时。`new`、`start` 和指标调用返回的错误仅涉及声明或数据校验，不表示消费失败。
 
 ```rust
-let ctx = otel.new(trace::RUN).attr("batch", 7).start(span::REQUEST)?;
+let mut ctx = otel.new(traces::RUN)?;
+ctx.set_attribute("batch", 7);
+ctx.log.info("run started");
 let parent = ctx.context();
-let work = ctx.start(span::LOOKUP)?;
+let work = ctx.attr("attempt", 1).start(spans::LOOKUP)?;
 work.log.info("work started");
 work.end();
 ctx.end();                                     // 结束根 Span，不是结束 Trace
-let later = parent.start(span::LOOKUP)?;       // 与 work 同父
+let later = parent.start(spans::LOOKUP)?;      // 与 work 同父
 later.end();
 ```
 

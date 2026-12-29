@@ -12,9 +12,11 @@
 //! builder.register(STEP)?;
 //! builder.subscribe("logs", Filter::all(), |r: Arc<Record>| println!("{:?}", r.signal))?;
 //! let otel = builder.init()?;
-//! let ctx = otel.new(RUN).start(STEP)?;
-//! ctx.log.attr("items", 3).info("ready");
-//! ctx.end();
+//! let root = otel.new(RUN)?;
+//! root.log.attr("items", 3).info("ready");
+//! let step = root.start(STEP)?;
+//! step.end();
+//! root.end();
 //! # Ok::<(), anyhow::Error>(())
 //! ```
 mod catalog;
@@ -142,7 +144,9 @@ impl AgentOTel {
         &self.publisher.resource
     }
 
-    /// Prepare a fresh trace. The caller supplies its first span explicitly.
+    /// Start a fresh trace by creating its only parentless span. The returned
+    /// span owns the root operation, not the lifetime of the whole trace.
+    /// To continue a remote trace use [`Contexts::init`] and [`Context::start`].
     /// ```compile_fail
     /// # use agent_otel::topics::{AgentOTel, SpanDef};
     /// # fn wrong(otel: &AgentOTel) {
@@ -150,7 +154,7 @@ impl AgentOTel {
     /// # }
     /// ```
     #[allow(clippy::new_ret_no_self, clippy::wrong_self_convention)]
-    pub fn new(&self, trace: TraceDef) -> SpanBuilder {
-        SpanBuilder::root(self.publisher.clone(), trace)
+    pub fn new(&self, trace: TraceDef) -> Result<Span> {
+        Span::root(self.publisher.clone(), trace)
     }
 }

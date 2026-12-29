@@ -13,7 +13,9 @@
 | Subscription | 哪些记录要交给我？ | 只取 WARN 及以上，或只取某两个指标 |
 | Subscriber | 收到后如何处理？ | 直接写入、批量发送、超时丢弃、保存后重试 |
 
-`Builder::register` 接收应用声明的 `TraceDef`、`SpanDef`、`Counter`、`Gauge`、`Histogram`。使用点分命名空间，例如 `demo.calls`。同一个信号类别、同一个限定名的相同声明注册多次只保留一份；角色、类型、单位或维度键列表冲突则报错。`otel.catalog().iter()` 可查看已注册声明。`TraceDef` 只标识本地链路，不额外发布 Trace 事件。
+`Builder::register` 接收应用声明的 `TraceDef`、`SpanDef`、`Counter`、`Gauge`、`Histogram`。使用点分命名空间，例如 `demo.calls`。同一个声明命名空间、同一个限定名的相同声明注册多次只保留一份；角色、类型、单位或维度键列表冲突则报错。`otel.catalog().iter()` 可查看已注册声明。
+
+`TraceDef` 声明根 Span，`SpanDef` 声明子 Span。两者在注册时分开，在发布时都是 `Signal::Span`，使用 `spans.<name>`，不额外发布 Trace 事件。例如 `TraceDef::new("demo.run")` 对应 `spans.demo.run`。判断根节点看 `parent_id` 是否为空，不看 `Record.trace`：后者只是已知的本地根声明，本地子操作也可能携带它，跨进程恢复不会推测它。
 
 初始化前通过 `builder.subscribe(topic, filter, subscriber)?` 注册。`*` 订阅全部，`logs` 匹配日志，`spans.*`、`metrics.demo.*` 按完整段前缀匹配，`metrics.demo.calls` 精确匹配。`init` 消耗 Builder，之后没有注册、撤销、自动发现或热更新入口。
 

@@ -40,6 +40,8 @@ pub struct Record {
     pub resource: Arc<Resource>,
     pub topic: String,
     pub time: SystemTime,
+    /// Local root declaration if known, not a trace identity. W3C only carries
+    /// the IDs in `context`, not the upstream application's declaration.
     pub trace: Option<TraceDef>,
     pub context: Option<SpanContext>,
     pub attributes: Attributes,
@@ -63,7 +65,7 @@ impl Publisher {
             resource: self.resource.clone(),
             topic,
             time,
-            trace: context.and_then(|ctx| ctx.trace),
+            trace: context.and_then(|ctx| ctx.trace.clone()),
             context: context.map(|ctx| ctx.identity().clone()),
             attributes,
             signal,

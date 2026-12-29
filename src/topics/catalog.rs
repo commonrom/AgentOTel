@@ -3,12 +3,23 @@ use super::{MetricDef, MetricKind, SpanKind};
 use anyhow::{Result, ensure};
 use std::collections::BTreeMap;
 
-#[derive(Clone, Copy, Debug, Eq, PartialEq)]
-pub struct TraceDef(pub &'static str);
+/// A root span declaration, not a second runtime object or signal. The newtype
+/// prevents starting a root through a child API (and vice versa).
+#[derive(Clone, Debug, Eq, PartialEq)]
+pub struct TraceDef(SpanDef);
 
 impl TraceDef {
     pub const fn new(name: &'static str) -> Self {
-        Self(name)
+        Self(SpanDef::new(name))
+    }
+
+    #[must_use]
+    pub const fn kind(self, kind: SpanKind) -> Self {
+        Self(self.0.kind(kind))
+    }
+
+    pub fn root(&self) -> &SpanDef {
+        &self.0
     }
 }
 
@@ -80,7 +91,7 @@ impl From<SpanDef> for Declaration {
 impl Declaration {
     fn key(&self) -> (&'static str, &'static str) {
         match self {
-            Self::Trace(def) => ("traces", def.0),
+            Self::Trace(def) => ("traces", def.root().name),
             Self::Span(def) => ("spans", def.name),
             Self::Metric(def) => ("metrics", def.name()),
         }
