@@ -3,3 +3,4 @@
 .env.*
 *.log
 *.jsonl
+__pycache__/

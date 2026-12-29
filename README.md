@@ -4,7 +4,7 @@ Rust 进程内可观测组件。业务代码只负责记录发生了什么；每
 
 ![AgentOTel 架构：各进程独立初始化，按订阅分发至三路输出](docs/architecture.png)
 
-[API 指南](docs/api.md) · [运行手册](docs/operations.md) · [迁移基线](docs/compatibility.md) · [发布流程](docs/releasing.md) · [Archify 源图](docs/architecture.archify.json)
+[API 指南](docs/api.md) · [运行手册](docs/operations.md) · [迁移与回滚](docs/migration.md) · [验收报告](docs/acceptance.md) · [发布流程](docs/releasing.md) · [Archify 源图](docs/architecture.archify.json)
 
 ## 作为 Git 依赖接入
 

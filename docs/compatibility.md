@@ -1,5 +1,7 @@
 # Capability baseline and migration gates
 
+> Historical comparison only. For the 0.4.0 API, remaining blockers and executable cutover checks, see [migration and rollback](migration.md).
+
 This is a **behavioral** contract, not a source-compatible re-export of 0.2.6. Baseline: standalone 0.3.0 at `057e88b`. Keep the old dependency pinned until its used capabilities have passed a replacement gate. Do not copy application code into this library.
 
 | Capability in 0.2.6 | Standalone baseline | Required migration check |
