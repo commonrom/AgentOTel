@@ -84,6 +84,7 @@ fn parse_state(raw: &str) -> Option<TraceState> {
 pub struct RequestContext {
     pub(super) span: SpanContext,
     pub(super) session: Option<Arc<str>>,
+    pub(super) parent: Option<SpanId>,
 }
 
 impl RequestContext {
@@ -91,6 +92,7 @@ impl RequestContext {
         Self {
             span,
             session: None,
+            parent: None,
         }
     }
 
@@ -101,14 +103,12 @@ impl RequestContext {
             if !sc.is_valid() {
                 return None;
             }
-            let session = cx
-                .get::<Self>()
-                .filter(|ctx| ctx.span == *sc)
-                .and_then(|ctx| ctx.session.clone());
-            Some(Self {
-                span: sc.clone(),
-                session,
-            })
+            Some(
+                cx.get::<Self>()
+                    .filter(|ctx| ctx.span == *sc)
+                    .cloned()
+                    .unwrap_or_else(|| Self::local(sc.clone())),
+            )
         })
     }
 
@@ -165,6 +165,10 @@ impl RequestContext {
     }
     pub fn span_id(&self) -> String {
         self.span.span_id().to_string()
+    }
+    /// Only known for an actual local scope. Never inferred from the wire.
+    pub fn parent_span_id(&self) -> Option<String> {
+        self.parent.map(|id| id.to_string())
     }
     pub fn session_id(&self) -> Option<&str> {
         self.session.as_deref()
@@ -281,6 +285,7 @@ impl RequestContextStore {
             return false;
         }
         local.span = remote.span;
+        local.parent = None;
         true
     }
     pub fn update_from_headers(&mut self, map: &HeaderMap) -> bool {

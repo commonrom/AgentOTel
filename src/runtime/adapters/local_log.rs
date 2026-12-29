@@ -86,6 +86,7 @@ impl Adapter for LocalLogAdapter {
             level,
             message,
             context,
+            ..
         } = &record.signal
         else {
             bail!("expected a log")

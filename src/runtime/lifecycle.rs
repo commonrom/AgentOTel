@@ -23,6 +23,8 @@ pub struct InitOptions {
     process_journey: bool,
     #[cfg(feature = "local")]
     pub(super) local_log: Option<std::path::PathBuf>,
+    #[cfg(feature = "local")]
+    pub(super) archive: Option<super::adapters::archive::Archive>,
 }
 
 impl InitOptions {
@@ -61,6 +63,19 @@ impl InitOptionsBuilder {
     /// Ignore all AgentOTel environment settings, including remote destinations.
     pub fn without_env(mut self) -> Self {
         self.0.ignore_env = true;
+        self
+    }
+    /// Deliver sanitized, typed logs on a dedicated bounded worker. Use this
+    /// for host-specific file layouts alongside, or instead of, a file path.
+    /// A callback must not re-enter the runtime or hold a lease. Errors count
+    /// as failed records, not retries. Install only on the initial host lease.
+    #[cfg(feature = "local")]
+    pub fn log_archive(
+        mut self,
+        capacity: usize,
+        write: impl FnMut(super::LogEntry<'_>) -> std::io::Result<()> + Send + 'static,
+    ) -> Self {
+        self.0.archive = Some(super::adapters::archive::Archive::new(capacity, write));
         self
     }
     pub fn build(self) -> InitOptions {
@@ -144,6 +159,11 @@ pub fn init(mut options: InitOptions) -> Result<ObservationGuard> {
         "invalid service.name"
     );
     if let Some(runtime) = registry.upgrade() {
+        #[cfg(feature = "local")]
+        ensure!(
+            options.archive.is_none(),
+            "cannot replace the running log archive"
+        );
         ensure!(
             (!options.process_journey || runtime.journey_id() == process_journey_id())
                 && runtime.service_name == options.service_name
@@ -168,7 +188,7 @@ pub fn init(mut options: InitOptions) -> Result<ObservationGuard> {
         .unwrap_or_else(|| Uuid::new_v4().to_string());
     ensure!(valid_identity(&instance), "invalid instance ID");
     #[cfg(any(feature = "local", feature = "otlp"))]
-    let dispatcher = super::adapters::install(&options, &instance)?;
+    let dispatcher = super::adapters::install(&mut options, &instance)?;
     #[cfg(not(any(feature = "local", feature = "otlp")))]
     let dispatcher = super::Dispatcher::default();
     let mut dispatcher = dispatcher;

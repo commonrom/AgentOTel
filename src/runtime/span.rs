@@ -222,6 +222,7 @@ impl<'a> ActiveSpan<'a> {
         let identity = RequestContext {
             span: context,
             session,
+            parent: None,
         };
         Self::with_identity(
             tracer,
@@ -236,9 +237,10 @@ impl<'a> ActiveSpan<'a> {
         tracer: Owner<'a>,
         operation: Operation,
         kind: SpanKind,
-        identity: RequestContext,
+        mut identity: RequestContext,
         parent_id: Option<SpanId>,
     ) -> Self {
+        identity.parent = parent_id;
         Self {
             log: Logger::new(tracer.dispatcher.clone(), Some(identity.clone())),
             identity,

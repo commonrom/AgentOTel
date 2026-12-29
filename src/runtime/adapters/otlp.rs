@@ -142,6 +142,7 @@ fn encode_log(r: &Record) -> LogRecord {
         level,
         message,
         context,
+        ..
     } = &r.signal
     else {
         unreachable!("dispatcher sent mixed signals")

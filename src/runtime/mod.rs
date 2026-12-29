@@ -13,6 +13,8 @@ mod delivery;
 mod dispatcher;
 #[cfg(feature = "local")]
 pub mod storage;
+#[cfg(feature = "local")]
+pub use adapters::archive::LogEntry;
 #[cfg(feature = "directives")]
 pub use bridge::LogLayer;
 pub use delivery::Delivery;
@@ -65,6 +67,8 @@ enum Signal {
         level: Level,
         message: String,
         context: Option<SpanContext>,
+        #[cfg(feature = "local")]
+        parent: Option<SpanId>,
     },
     Metric {
         metric: MetricDef,

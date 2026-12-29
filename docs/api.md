@@ -47,3 +47,9 @@ archify finalize architecture docs/architecture.archify.json agentotel.html --qu
 - `otlp` 的 `acknowledged::Destination` 用于已有持久化队列。接收完成策略处理的 OTLP Protobuf 信封，返回拒收数量或明确的重试/拒绝结果，不做内部重放。一个信封只交给一个投递入口。仅同源 HTTPS 或无自定义头的数字回环 HTTP；禁止重定向。默认内存 Adapter 仍使用自己的独立队列与重试策略。
 
 本地执行 `bash scripts/verify_features.sh` 验证九种特性组合，包含原生仪表单独和与所有输出组合的测试。
+
+### 已有本地归档格式
+
+`local` 下可在首次初始化时增加 `log_archive(capacity, write)`。它只订阅日志，容量范围为 1–65536 条，与普通文件和远端队列独立。回调只负责宿主独有的字段布局、文件命名或索引，可与 `storage::Segment` 组合。不需要再安装第二个日志订阅器或排队线程。
+
+回调在独立线程顺序接收 `LogEntry`。消息和属性已执行组件脱敏，仍须在埋点处避免敏感内容。使用条目携带的时间和关联字段，不能在消费线程读取当前上下文。只有已知本地操作能提供其父 ID；远程上下文不能推导出祖先。回调不得持有宿主租约、回调组件、递归记录或无限等待。单条失败不重试、不阻断其他出口；监控 `diagnostics()` 中 `log-archive` 的丢弃和失败数，检查最后一份租约的 `shutdown()` 结果。
