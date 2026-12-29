@@ -1,4 +1,4 @@
-use crate::runtime::{Attributes, Record, Signal, SpanContext, dispatcher::Dispatcher, now_ns};
+use crate::runtime::{Attributes, Record, RequestContext, Signal, dispatcher::Dispatcher, now_ns};
 use std::sync::Arc;
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord)]
@@ -23,7 +23,7 @@ impl Level {
 /// Inside an instrumented scope, ordinary log calls inherit the current span.
 pub struct Logger {
     dispatcher: Arc<Dispatcher>,
-    context: Option<SpanContext>,
+    pub(super) context: Option<RequestContext>,
 }
 
 macro_rules! level_methods {
@@ -38,7 +38,7 @@ macro_rules! level_methods {
 }
 
 impl Logger {
-    pub(super) fn new(dispatcher: Arc<Dispatcher>, context: Option<SpanContext>) -> Self {
+    pub(super) fn new(dispatcher: Arc<Dispatcher>, context: Option<RequestContext>) -> Self {
         Self {
             dispatcher,
             context,
@@ -50,13 +50,17 @@ impl Logger {
     level_methods!(warn, warn_with, Warn);
     level_methods!(error, error_with, Error);
 
-    fn emit(&self, level: Level, message: String, attributes: Attributes) {
+    fn emit(&self, level: Level, message: String, mut attributes: Attributes) {
+        let ctx = self.context.clone().or_else(RequestContext::current);
+        if let Some(id) = ctx.as_ref().and_then(RequestContext::session_id) {
+            attributes.insert("session_id", id);
+        }
         self.dispatcher.publish(Record {
             time_ns: now_ns(),
             signal: Signal::Log {
                 level,
                 message,
-                context: self.context.clone().or_else(super::span::current),
+                context: ctx.map(|c| c.span),
             },
             attributes,
         });

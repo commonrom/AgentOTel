@@ -11,7 +11,11 @@ use opentelemetry_proto::tonic::{
         ResourceMetrics, ScopeMetrics, Sum, metric, number_data_point,
     },
     resource::v1::Resource,
-    trace::v1::{ResourceSpans, ScopeSpans, Span, span::SpanKind},
+    trace::v1::{
+        ResourceSpans, ScopeSpans, Span, Status,
+        span::{Link, SpanKind},
+        status::StatusCode,
+    },
 };
 use prost::Message;
 use reqwest::{blocking::Client, redirect::Policy};
@@ -219,12 +223,36 @@ impl OtlpExporter {
             }
             Signal::Span {
                 operation,
+                status,
+                links,
                 context,
                 parent_id,
                 kind,
                 duration_ns,
             } => {
+                use crate::SpanStatus;
                 let span = Span {
+                    status: match status {
+                        SpanStatus::Unset => None,
+                        SpanStatus::Ok => Some(Status {
+                            code: StatusCode::Ok as i32,
+                            ..Default::default()
+                        }),
+                        SpanStatus::Error => Some(Status {
+                            code: StatusCode::Error as i32,
+                            ..Default::default()
+                        }),
+                    },
+                    links: links
+                        .iter()
+                        .map(|sc| Link {
+                            trace_id: sc.trace_id().to_bytes().to_vec(),
+                            span_id: sc.span_id().to_bytes().to_vec(),
+                            trace_state: sc.trace_state().header(),
+                            flags: sc.trace_flags().to_u8() as u32,
+                            ..Default::default()
+                        })
+                        .collect(),
                     attributes,
                     name: operation.name().to_owned(),
                     trace_id: context.trace_id().to_bytes().to_vec(),

@@ -7,6 +7,8 @@ mod dispatcher;
 mod lifecycle;
 mod log;
 mod metric;
+mod propagation;
+pub use propagation::{RequestContext, RequestContextStore};
 mod span;
 
 #[cfg(any(feature = "otlp", test))]
@@ -19,7 +21,7 @@ pub use lifecycle::{InitOptions, InitOptionsBuilder, ObservationGuard, global, i
 pub use log::{Level, Logger};
 pub use metric::{DURATION_BOUNDS_MS, Distribution, MetricValue, Metrics, Snapshot, Timer};
 use opentelemetry::trace::{SpanContext, SpanId, SpanKind};
-pub use span::{ActiveSpan, Tracer, headers};
+pub use span::{ActiveSpan, SpanStatus, Tracer, headers};
 use std::{
     sync::Arc,
     time::{SystemTime, UNIX_EPOCH},
@@ -57,6 +59,8 @@ enum Signal {
     },
     Span {
         operation: Operation,
+        links: Vec<SpanContext>,
+        status: SpanStatus,
         context: SpanContext,
         parent_id: Option<SpanId>,
         kind: SpanKind,

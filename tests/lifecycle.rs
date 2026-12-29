@@ -50,6 +50,27 @@ fn process_lease_and_per_request_context_are_independent() -> anyhow::Result<()>
     assert!(global().is_none());
     let restarted = init(options("first"))?;
     assert_ne!(restarted.journey_id(), journey);
-    assert_eq!(restarted.shutdown()?, Some(vec![]));
+    let barrier = std::sync::Barrier::new(9);
+    let last = std::thread::scope(|scope| {
+        let leases: Vec<_> = (0..8)
+            .map(|_| {
+                scope.spawn(|| {
+                    let guard = init(options("first")).unwrap();
+                    assert_eq!(guard.journey_id(), global().unwrap().journey_id());
+                    barrier.wait();
+                    guard.shutdown().unwrap().is_some()
+                })
+            })
+            .collect();
+        barrier.wait();
+        let is_last = restarted.shutdown().unwrap().is_some();
+        usize::from(is_last)
+            + leases
+                .into_iter()
+                .map(|j| usize::from(j.join().unwrap()))
+                .sum::<usize>()
+    });
+    assert_eq!(last, 1);
+    assert!(global().is_none());
     Ok(())
 }

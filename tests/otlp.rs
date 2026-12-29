@@ -62,12 +62,17 @@ async fn host() -> Result<()> {
         otel.log
             .info_with("done", Attributes::new().with("items", 2))
     });
+    let previous = operation.context();
     operation.end();
     otel.log.debug("outside");
-    let turn = otel.trace.start_with(
+    let mut turn = otel.trace.start_with(
         traces::AGENT_TURN,
         Attributes::new().with("turn.result", "ok"),
     );
+    turn.set_session_id("demo");
+    turn.set_status(agent_otel::SpanStatus::Error);
+    assert!(turn.add_link(&previous));
+    assert!(!turn.add_link(&previous));
     let call = turn.start_client(spans::SDK_REQUEST);
     call.end();
     turn.end();
@@ -84,6 +89,17 @@ async fn host() -> Result<()> {
         .histogram_with(metrics::MODEL_DURATION, 5., dims);
     otel.metric
         .histogram_with(metrics::MODEL_DURATION, 6., dims);
+    // A non-recording parent still propagates its identity, not sampled spans.
+    let mut unsampled = carrier.clone();
+    unsampled.insert(
+        headers::TRACEPARENT.to_owned(),
+        "00-11111111111111111111111111111111-2222222222222222-00".to_owned(),
+    );
+    let parent = otel.trace.accept(spans::HANDLE_REQUEST, &unsampled);
+    let child = parent.start_span(spans::TOOL_CALL);
+    assert!(child.context().traceparent().ends_with("-00"));
+    child.end();
+    parent.end();
     let counts = otel.shutdown()?.unwrap();
     match case.as_str() {
         "all" => {
@@ -245,6 +261,10 @@ fn loopback_decodes_filtered_otlp_requests_and_real_parentage() -> Result<()> {
     assert_eq!(logs[0].span_id, server.span_id);
     assert_eq!(logs[0].trace_id, server.trace_id);
     assert!(logs[1].trace_id.is_empty() && logs[1].span_id.is_empty());
+    assert_eq!(text(&spans[1].attributes, "session_id"), "demo");
+    assert_eq!(spans[2].links[0].span_id, server.span_id);
+    assert_eq!(spans[2].links[0].trace_id, server.trace_id);
+    assert_eq!(spans[2].status.as_ref().unwrap().code, 2);
     assert_eq!(spans[1].kind, SpanKind::Client as i32);
     assert_eq!(spans[1].parent_span_id, spans[2].span_id);
     assert!(spans[2].parent_span_id.is_empty());

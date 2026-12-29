@@ -1,30 +1,20 @@
 use super::{
-    AttributeValue, Attributes, Logger, Operation, Record, Signal, SpanContext, SpanDef, SpanId,
-    SpanKind, TraceDef, dispatcher::Dispatcher, now_ns,
+    AttributeValue, Attributes, Logger, Operation, Record, RequestContext, Signal, SpanContext,
+    SpanDef, SpanId, SpanKind, TraceDef, dispatcher::Dispatcher, now_ns,
 };
 use opentelemetry::{
     Context,
-    propagation::{Extractor, Injector, TextMapPropagator},
-    trace::{FutureExt, TraceContextExt, TraceFlags},
+    propagation::{Extractor, Injector},
+    trace::{FutureExt, TraceFlags},
 };
-use opentelemetry_sdk::{
-    propagation::TraceContextPropagator,
-    trace::{IdGenerator, RandomIdGenerator},
-};
+use opentelemetry_sdk::trace::{IdGenerator, RandomIdGenerator};
 use std::{mem, sync::Arc, time::Instant};
 
 pub mod headers {
+    pub const SSE_TRACE_CONTEXT: &str = "x-codeagent-trace-context";
     pub const JOURNEY_ID: &str = "x-codeagent-journey-id";
     pub const TRACEPARENT: &str = "traceparent";
     pub const TRACESTATE: &str = "tracestate";
-}
-
-pub(super) fn current() -> Option<SpanContext> {
-    Context::map_current(|cx| {
-        let span = cx.span();
-        let sc = span.span_context();
-        sc.is_valid().then(|| sc.clone())
-    })
 }
 
 pub struct Tracer {
@@ -49,19 +39,38 @@ impl Tracer {
         root
     }
 
+    /// A session is a local correlation field, not a parent span or a metric dimension.
+    pub fn start_in_session(&self, trace: TraceDef, session_id: &str) -> ActiveSpan<'_> {
+        let mut span = self.start(trace);
+        span.set_session_id(session_id);
+        span
+    }
+    /// Continue deferred work without keeping the original guard alive.
+    pub fn start_from(&self, span: SpanDef, parent: &RequestContext) -> ActiveSpan<'_> {
+        ActiveSpan::new(
+            self,
+            Operation::Child(span),
+            SpanKind::Internal,
+            Some(parent),
+        )
+    }
+    pub(super) fn client_from(&self, span: SpanDef, parent: &RequestContext) -> ActiveSpan<'_> {
+        ActiveSpan::new(self, Operation::Child(span), SpanKind::Client, Some(parent))
+    }
+    pub fn accept_http(&self, span: SpanDef, headers: &http::HeaderMap) -> ActiveSpan<'_> {
+        self.accept(span, &super::propagation::HttpHeaders(headers))
+    }
     /// Start a SERVER span. Absent/invalid remote context starts a new trace, never
     /// an unrelated local one. Supply headers only from a trusted transport.
     pub fn accept(&self, span: SpanDef, carrier: &dyn Extractor) -> ActiveSpan<'_> {
-        let cx = TraceContextPropagator::new().extract_with_context(&Context::new(), carrier);
-        let parent = cx.span();
-        let sc = parent.span_context();
+        let parent = RequestContext::extract(carrier);
         let mut server = ActiveSpan::new(
             self,
             Operation::Child(span),
             SpanKind::Server,
-            sc.is_valid().then_some(sc),
+            parent.as_ref(),
         );
-        if sc.is_valid()
+        if parent.is_some()
             && let Some(id) = carrier.get(headers::JOURNEY_ID)
             && id.len() <= 64
             && !id.is_empty()
@@ -73,13 +82,23 @@ impl Tracer {
     }
 }
 
+#[derive(Clone, Copy, Debug, Default)]
+pub enum SpanStatus {
+    #[default]
+    Unset,
+    Ok,
+    Error,
+}
+
 #[must_use = "keep the guard alive for the duration of the operation"]
 pub struct ActiveSpan<'a> {
     pub log: Logger,
+    identity: RequestContext,
+    links: Vec<SpanContext>,
+    status: SpanStatus,
     tracer: &'a Tracer,
     operation: Operation,
     kind: SpanKind,
-    context: SpanContext,
     attributes: Attributes,
     parent_id: Option<SpanId>,
     time_ns: u64,
@@ -91,8 +110,10 @@ impl<'a> ActiveSpan<'a> {
         tracer: &'a Tracer,
         operation: Operation,
         kind: SpanKind,
-        parent: Option<&SpanContext>,
+        parent: Option<&RequestContext>,
     ) -> Self {
+        let session = parent.and_then(|ctx| ctx.session.clone());
+        let parent = parent.map(|ctx| &ctx.span);
         let ids = RandomIdGenerator::default();
         let context = SpanContext::new(
             parent.map_or_else(|| ids.new_trace_id(), SpanContext::trace_id),
@@ -101,12 +122,18 @@ impl<'a> ActiveSpan<'a> {
             false,
             parent.map(|p| p.trace_state().clone()).unwrap_or_default(),
         );
+        let identity = RequestContext {
+            span: context,
+            session,
+        };
         Self {
-            log: Logger::new(tracer.dispatcher.clone(), Some(context.clone())),
+            log: Logger::new(tracer.dispatcher.clone(), Some(identity.clone())),
+            identity,
+            links: Vec::new(),
+            status: SpanStatus::Unset,
             tracer,
             operation,
             kind,
-            context,
             attributes: Attributes::new(),
             parent_id: parent.map(SpanContext::span_id),
             time_ns: now_ns(),
@@ -114,11 +141,36 @@ impl<'a> ActiveSpan<'a> {
         }
     }
 
+    /// Links express causal relationships without overriding the tree parent.
+    pub fn add_link(&mut self, related: &RequestContext) -> bool {
+        if self.links.len() >= 32 || self.links.contains(&related.span) {
+            return false;
+        }
+        self.links.push(related.span.clone());
+        true
+    }
+    pub fn set_status(&mut self, status: SpanStatus) {
+        self.status = status;
+    }
+    pub fn context(&self) -> RequestContext {
+        self.identity.clone()
+    }
+    pub fn journey_id(&self) -> &str {
+        &self.tracer.dispatcher.journey_id
+    }
+    /// Attach an opaque business ID, inherited only by children and scoped logs.
+    /// Blank, control-containing and oversized IDs are ignored.
+    pub fn set_session_id(&mut self, id: &str) {
+        if !id.trim().is_empty() && id.len() <= 128 && !id.chars().any(char::is_control) {
+            self.identity.session = Some(Arc::from(id));
+            self.log.context = Some(self.identity.clone());
+        }
+    }
     pub fn trace_id(&self) -> String {
-        self.context.trace_id().to_string()
+        self.identity.trace_id()
     }
     pub fn span_id(&self) -> String {
-        self.context.span_id().to_string()
+        self.identity.span_id()
     }
     pub fn parent_span_id(&self) -> Option<String> {
         self.parent_id.map(|p| p.to_string())
@@ -129,7 +181,7 @@ impl<'a> ActiveSpan<'a> {
     }
 
     fn scoped_context(&self) -> Context {
-        Context::current().with_remote_span_context(self.context.clone())
+        self.identity.scoped()
     }
 
     /// Scope synchronous code only. For asynchronous work use `instrument` instead.
@@ -148,7 +200,7 @@ impl<'a> ActiveSpan<'a> {
 
     /// Write W3C trace context and the local journey to a fresh per-request carrier.
     pub fn inject(&self, carrier: &mut dyn Injector) {
-        TraceContextPropagator::new().inject_context(&self.scoped_context(), carrier);
+        self.identity.inject(carrier);
         carrier.set(
             headers::JOURNEY_ID,
             self.tracer.dispatcher.journey_id.clone(),
@@ -176,7 +228,7 @@ impl<'a> ActiveSpan<'a> {
             self.tracer,
             Operation::Child(span),
             SpanKind::Internal,
-            Some(&self.context),
+            Some(&self.identity),
         )
     }
 
@@ -191,23 +243,28 @@ impl<'a> ActiveSpan<'a> {
             self.tracer,
             Operation::Child(span),
             SpanKind::Client,
-            Some(&self.context),
+            Some(&self.identity),
         )
     }
 }
 
 impl Drop for ActiveSpan<'_> {
     fn drop(&mut self) {
-        if !self.context.is_sampled() {
+        if !self.identity.span.is_sampled() {
             return;
+        }
+        if let Some(session) = self.identity.session.clone() {
+            self.attributes.insert("session_id", session.as_ref());
         }
         self.tracer.dispatcher.publish(Record {
             time_ns: self.time_ns,
             attributes: mem::take(&mut self.attributes),
             signal: Signal::Span {
                 operation: self.operation,
+                status: self.status,
+                links: mem::take(&mut self.links),
                 kind: self.kind.clone(),
-                context: self.context.clone(),
+                context: self.identity.span.clone(),
                 parent_id: self.parent_id,
                 duration_ns: self.started.elapsed().as_nanos() as u64,
             },

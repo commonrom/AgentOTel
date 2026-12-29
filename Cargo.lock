@@ -8,6 +8,7 @@ version = "0.3.0"
 dependencies = [
  "anyhow",
  "chrono",
+ "http",
  "opentelemetry",
  "opentelemetry-proto",
  "opentelemetry_sdk",

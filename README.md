@@ -28,8 +28,7 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
         .local_log("worker.jsonl")
         .build())?;
     otel.log.info("ready"); // 有 journey_id，没有虚构的 trace_id、span_id
-    let mut turn = otel.trace.start(traces::AGENT_TURN);
-    turn.set_attribute("session.id", "example");
+    let turn = otel.trace.start_in_session(traces::AGENT_TURN, "example");
     let mut call = turn.start_span(spans::MODEL_CALL);
     call.set_attribute("model.name", "example-model");
     call.in_scope(|| {
@@ -79,7 +78,11 @@ let server = otel.trace.accept(spans::HANDLE_REQUEST, &headers);
 server.in_scope(|| otel.log.info("handling request"));
 ```
 
-`inject`/`accept` 使用 OpenTelemetry W3C 传播器传递 `traceparent` 和 `tracestate`。接收端使用真实 CLIENT Span ID 作为父 ID，保留自己的 Journey，并将 `x-codeagent-journey-id` 记为 `client.journey_id`。没有有效父上下文时开启新 Trace，不会意外接入同线程的其他请求。远端未采样时继续传递上下文，但不导出对应 Span。不要将外来标识用于鉴权。
+`inject`/`accept` 使用 OpenTelemetry 上下文类型传递 `traceparent` 和 `tracestate`。接收端使用真实 CLIENT Span ID 作为父 ID，保留自己的 Journey，并将 `x-codeagent-journey-id` 记为 `client.journey_id`。没有有效父上下文时开启新 Trace，不会意外接入同线程的其他请求。远端未采样时继续传递上下文，但不导出对应 Span。不要将外来标识用于鉴权。
+
+`start_in_session` 或 `set_session_id` 让 `session_id` 关联本地子 Span 和作用域日志。它不会被写到传输头，接收端应从可信业务上下文自行绑定。`context()` 返回独立的快照；`otel.trace.start_from` 可从快照启动延迟任务。`add_link` 记录与其他操作的因果联系，不替换父节点。`set_status` 标记成功或失败。
+
+使用 `http::HeaderMap` 时优先选择 `span.inject_http` 与 `otel.trace.accept_http`，而不是把重复头压平为字符串。每个逻辑流使用独立的 `RequestContextStore`。默认禁用；`scoped(turn.context())` 返回临时启用的独立副本。`begin_http` 创建真正的 CLIENT，`negotiate_sse` 添加可选协商头；收到响应后用 `update_from_headers`，收到已解析的 SSE data 后用 `update_from_payload` 验证并更新游标。不同 Trace 的事件不会覆盖该流，切换交互时应新建游标。服务端可用 `context().sse_metadata()` 构造协商后的 `metadata`。参见[跨进程测试](tests/two_process.rs)。
 
 ## 订阅与配置
 
