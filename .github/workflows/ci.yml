@@ -1,0 +1,61 @@
+name: Validate AgentOTel
+on:
+  pull_request:
+  push:
+    branches: [main]
+    tags: ['v*']
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+env:
+  CARGO_TERM_COLOR: always
+  RUSTDOCFLAGS: -D warnings
+
+jobs:
+  verify:
+    runs-on: ubuntu-latest
+    timeout-minutes: 25
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+      - name: Toolchain
+        run: |
+          rustup toolchain install stable --profile minimal --component rustfmt,clippy
+          rustup default stable
+          rustc --version
+      - name: Version and formatting
+        run: |
+          python3 scripts/check_version.py
+          if [[ "$GITHUB_REF_TYPE" == tag ]]; then python3 scripts/check_version.py "$GITHUB_REF_NAME"; fi
+          cargo fmt --check
+          rustfmt --edition 2024 --check scripts/consumers/*.rs
+      - name: Test feature boundaries and check warnings
+        run: |
+          for features in '' runtime local directives otlp local,otlp local,otlp,directives; do
+            cargo clippy --locked --no-default-features --features "$features" --all-targets -- -D warnings
+            cargo test --locked --no-default-features --features "$features"
+          done
+          cargo doc --locked --all-features --no-deps
+      - name: Exercise standalone Git consumers
+        if: github.event_name == 'push'
+        env:
+          CARGO_TARGET_DIR: ${{ github.workspace }}/target
+        run: python3 scripts/verify_git.py "$(git rev-parse HEAD)"
+
+  draft:
+    if: github.event_name == 'push' && github.ref_type == 'tag'
+    needs: verify
+    runs-on: ubuntu-latest
+    timeout-minutes: 5
+    permissions:
+      contents: write
+    steps:
+      - name: Draft a GitHub release for review
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          gh release create "$GITHUB_REF_NAME" --repo "$GITHUB_REPOSITORY" --verify-tag \
+            --draft --title "AgentOTel $GITHUB_REF_NAME" --generate-notes

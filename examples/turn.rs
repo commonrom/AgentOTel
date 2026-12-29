@@ -9,24 +9,25 @@ fn main() -> anyhow::Result<()> {
             .build(),
     )?;
     otel.log.info("ready");
-    let mut turn = otel.trace.start(traces::AGENT_TURN);
-    turn.set_attribute("session.id", "example-session");
+    let turn = otel
+        .trace
+        .start_in_session(traces::AGENT_TURN, "example-session");
     let mut call = turn.start_span(spans::MODEL_CALL);
     call.set_attribute("model.name", "example");
     call.in_scope(|| {
         otel.log
             .info_with("completed", Attributes::new().with("attempt", 1));
-        otel.metric.gauge_with(
-            metrics::MODEL_LATENCY,
-            240,
-            ModelDims {
-                tier: ModelTier::Fast,
-                streaming: true,
-            },
-        );
+        let dims = ModelDims {
+            tier: ModelTier::Fast,
+            streaming: true,
+        };
+        let _timer = otel.metric.start_timer_with(metrics::MODEL_DURATION, dims);
+        otel.metric.counter_with(metrics::MODEL_REQUESTS, 1, dims);
+        otel.metric.gauge_with(metrics::MODEL_LATENCY, 240, dims);
     });
     call.end();
     turn.end();
+    assert_eq!(otel.metric.snapshot().len(), 3);
     otel.shutdown()?;
     Ok(())
 }

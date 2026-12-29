@@ -4,9 +4,11 @@ Rust 进程内可观测组件。业务代码只负责记录发生了什么；每
 
 ![AgentOTel 架构：各进程独立初始化，按订阅分发至三路输出](docs/architecture.png)
 
+[API 指南](docs/api.md) · [运行手册](docs/operations.md) · [迁移基线](docs/compatibility.md) · [发布流程](docs/releasing.md) · [Archify 源图](docs/architecture.archify.json)
+
 ## 作为 Git 依赖接入
 
-Cargo 包名 `agent-otel`，Rust 路径 `agent_otel`。这是独立的 `0.3.0` 接口，未发布到 crates.io。将下面的占位符替换为已验收的完整提交 SHA。同一进程中的宿主、库和 SDK 应使用完全相同的 Git URL 和 `rev`，避免加载多个运行时。
+Cargo 包名 `agent-otel`，Rust 路径 `agent_otel`。这是独立的 `0.4.0` 接口，未发布到 crates.io。将下面的占位符替换为已验收的完整提交 SHA。同一进程中的宿主、库和 SDK 应使用完全相同的 Git URL 和 `rev`，避免加载多个运行时。
 
 ```toml
 [dependencies]
@@ -129,4 +131,4 @@ cargo clippy --locked --all-targets -- -D warnings
 cargo test --locked
 ```
 
-测试用本机回环接收并独立解码 OTLP 请求，验证订阅重叠、上下文隔离、父子关系、文件输出和禁用端点。测试不需要生产 Collector。
+可用 `python3 scripts/verify_git.py <完整提交SHA>` 从公开远端构建两个独立 Rust 消费项目。测试用本机回环接收并独立解码 OTLP 请求，验证订阅重叠、上下文隔离、父子关系、文件输出和禁用端点。测试不需要生产 Collector。
