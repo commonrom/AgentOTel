@@ -1,15 +1,30 @@
 //! Typed identifiers. Producers cannot construct arbitrary instruments or metric labels.
 use crate::Attributes;
 
+/// The wire type is part of the declaration, never supplied by a caller.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum MetricKind {
+    Gauge,
+    Counter,
+    Histogram,
+}
+
+/// Backwards-compatible name for the catalog descriptor.
+pub type GaugeDef = MetricDef;
+
 /// The dispatcher uses this descriptor after the typed dimension values are encoded.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
-pub struct GaugeDef {
+pub struct MetricDef {
+    kind: MetricKind,
     name: &'static str,
     unit: &'static str,
     keys: &'static [&'static str],
 }
 
-impl GaugeDef {
+impl MetricDef {
+    pub fn kind(self) -> MetricKind {
+        self.kind
+    }
     pub fn name(self) -> &'static str {
         self.name
     }
@@ -21,22 +36,31 @@ impl GaugeDef {
     }
 }
 
-/// Only this module can bind a dimension type to a metric.
-#[derive(Debug, Clone, Copy)]
-pub struct Gauge<D> {
-    pub(crate) def: GaugeDef,
-    #[cfg_attr(not(feature = "runtime"), allow(dead_code))]
-    pub(crate) encode: fn(D) -> Attributes,
+// Keep instrument classes distinct even when their dimension types agree.
+macro_rules! instrument {
+    ($ty:ident) => {
+        #[derive(Debug, Clone, Copy)]
+        pub struct $ty<D> {
+            pub(crate) def: MetricDef,
+            #[cfg_attr(not(feature = "runtime"), allow(dead_code))]
+            pub(crate) encode: fn(D) -> Attributes,
+        }
+        impl<D> $ty<D> {
+            pub fn name(&self) -> &'static str {
+                self.def.name
+            }
+            pub fn unit(&self) -> &'static str {
+                self.def.unit
+            }
+            pub fn descriptor(&self) -> MetricDef {
+                self.def
+            }
+        }
+    };
 }
-
-impl<D> Gauge<D> {
-    pub fn name(&self) -> &'static str {
-        self.def.name
-    }
-    pub fn unit(&self) -> &'static str {
-        self.def.unit
-    }
-}
+instrument!(Gauge);
+instrument!(Counter);
+instrument!(Histogram);
 
 #[derive(Debug, Clone, Copy)]
 pub enum ModelTier {
@@ -84,21 +108,25 @@ impl QueueKind {
 }
 
 pub mod metrics {
-    use super::{Gauge, GaugeDef, ModelDims, QueueKind};
+    use super::{Counter, Gauge, Histogram, MetricDef, MetricKind, ModelDims, QueueKind};
 
-    macro_rules! gauges {
-        ($($id:ident => ($name:literal, $unit:literal, $dims:ident)),+ $(,)?) => {
-            $(pub const $id: Gauge<$dims> = Gauge {
-                def: GaugeDef { name: $name, unit: $unit, keys: $dims::KEYS },
+    macro_rules! instruments {
+        ($($id:ident => $kind:ident($name:literal, $unit:literal, $dims:ident)),+ $(,)?) => {
+            $(pub const $id: $kind<$dims> = $kind {
+                def: MetricDef {kind: MetricKind::$kind, name: $name, unit: $unit, keys: $dims::KEYS },
                 encode: $dims::attributes,
             };)+
-            pub const ALL: &[GaugeDef] = &[$($id.def),+];
+            pub const ALL: &[MetricDef] = &[$($id.def),+];
         };
     }
-    gauges! {
-        MODEL_LATENCY => ("model.latency", "ms", ModelDims),
-        MODEL_TOKENS => ("model.tokens", "{token}", ModelDims),
-        QUEUE_DEPTH => ("queue.depth", "{item}", QueueKind),
+    instruments! {
+        MODEL_LATENCY => Gauge("model.latency", "ms", ModelDims),
+        MODEL_TOKENS => Gauge("model.tokens", "{token}", ModelDims),
+        QUEUE_DEPTH => Gauge("queue.depth", "{item}", QueueKind),
+        MODEL_REQUESTS => Counter("model.requests", "{request}", ModelDims),
+        QUEUE_DROPPED => Counter("queue.dropped", "{item}", QueueKind),
+        MODEL_DURATION => Histogram("model.duration", "ms", ModelDims),
+        QUEUE_WAIT => Histogram("queue.wait", "ms", QueueKind),
     }
 }
 

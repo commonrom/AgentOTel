@@ -11,13 +11,13 @@ mod span;
 
 #[cfg(any(feature = "otlp", test))]
 use crate::metrics;
-use crate::{AttributeValue, Attributes, Gauge, GaugeDef, SpanDef, TraceDef};
+use crate::{AttributeValue, Attributes, MetricDef, SpanDef, TraceDef};
 use anyhow::Result;
 pub use dispatcher::AdapterStats;
 use dispatcher::Dispatcher;
 pub use lifecycle::{InitOptions, InitOptionsBuilder, ObservationGuard, global, init};
 pub use log::{Level, Logger};
-pub use metric::Metrics;
+pub use metric::{DURATION_BOUNDS_MS, Distribution, MetricValue, Metrics, Snapshot, Timer};
 use opentelemetry::trace::{SpanContext, SpanId, SpanKind};
 pub use span::{ActiveSpan, Tracer, headers};
 use std::{
@@ -50,9 +50,10 @@ enum Signal {
         message: String,
         context: Option<SpanContext>,
     },
-    Gauge {
-        metric: GaugeDef,
-        value: i64,
+    Metric {
+        metric: MetricDef,
+        value: MetricValue,
+        start_ns: u64,
     },
     Span {
         operation: Operation,
@@ -91,9 +92,7 @@ impl AgentOTel {
     fn new(service_name: String, instance_id: String, dispatcher: Dispatcher) -> Self {
         let dispatcher = Arc::new(dispatcher);
         Self {
-            metric: Metrics {
-                dispatcher: dispatcher.clone(),
-            },
+            metric: Metrics::new(dispatcher.clone()),
             log: Logger::new(dispatcher.clone(), None),
             trace: Tracer {
                 dispatcher: dispatcher.clone(),

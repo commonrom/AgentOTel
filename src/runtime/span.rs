@@ -42,6 +42,13 @@ impl Tracer {
         ActiveSpan::new(self, Operation::Root(trace), SpanKind::Internal, None)
     }
 
+    /// Start a root with attributes, without changing the thread's current context.
+    pub fn start_with(&self, trace: TraceDef, attributes: Attributes) -> ActiveSpan<'_> {
+        let mut root = self.start(trace);
+        root.attributes = attributes;
+        root
+    }
+
     /// Start a SERVER span. Absent/invalid remote context starts a new trace, never
     /// an unrelated local one. Supply headers only from a trusted transport.
     pub fn accept(&self, span: SpanDef, carrier: &dyn Extractor) -> ActiveSpan<'_> {
@@ -171,6 +178,12 @@ impl<'a> ActiveSpan<'a> {
             SpanKind::Internal,
             Some(&self.context),
         )
+    }
+
+    pub fn start_span_with(&self, span: SpanDef, attributes: Attributes) -> ActiveSpan<'_> {
+        let mut child = self.start_span(span);
+        child.attributes = attributes;
+        child
     }
 
     pub fn start_client(&self, span: SpanDef) -> ActiveSpan<'_> {

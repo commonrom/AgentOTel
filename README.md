@@ -49,7 +49,19 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
 - **生命周期**：进程首次 `init` 生成 `journey_id`。可通过 `.instance_id(...)` 指定服务实例标识，默认生成 UUID。相同服务复用运行时；服务名或显式实例 ID 冲突则报错。首个初始化决定输出配置，之后不会热加载。最后一个 guard 释放时排空队列；显式 `shutdown()` 可检查错误，非最后一个调用返回 `Ok(None)`。
 - **Trace**：一次交互一条 Trace，根 Span 表示整轮操作，模型、工具等操作用子 Span。Session 只是业务关联属性，多轮可以有相同的 Session。子 Span 借用父对象，不能比它活得更久。
 - **Log**：`otel.log.debug/info/warn/error` 不需要声明；`*_with` 支持文本、整数、有限浮点数、布尔属性。`span.log.info(...)` 显式关联；`span.in_scope(|| ...)` 让普通日志自动关联。仅创建 Span 不会改变当前上下文。异步请用 `span.instrument(future).await`，不要用同步闭包包裹 future 的构造。新任务需要显式传递上下文。
-- **Metric**：当前实现整数 Gauge。`otel.metric.gauge(metrics::QUEUE_DEPTH, 3)` 不传维度，`gauge_with` 只接受该声明绑定的维度类型。不把 Journey、Session、请求 ID 放进指标标签。
+- **Metric**：支持整数 Gauge、单调 Counter 和毫秒 Histogram。`otel.metric.gauge(metrics::QUEUE_DEPTH, 3)` 不传维度，`gauge_with` 只接受该声明绑定的维度类型。不把 Journey、Session、请求 ID 放进指标标签。
+
+```rust
+let dims = ModelDims { tier: ModelTier::Fast, streaming: true };
+otel.metric.counter_with(metrics::MODEL_REQUESTS, 1, dims);
+otel.metric.histogram_with(metrics::MODEL_DURATION, 12.5, dims);
+let timer = otel.metric.start_timer_with(metrics::MODEL_DURATION, dims);
+// 调用业务操作后，显式结束或让 timer 离开作用域。
+timer.end();
+let snapshot = otel.metric.snapshot();
+```
+
+Counter 接收非负增量，最大累计值为 `i64::MAX`；Histogram 使用固定毫秒桶，忽略负数与非有限值，也可调用 `record_duration` 传入 `Duration`。同一声明的不同维度分别累计，`snapshot()` 不重置数据，也不创建导出器。它不是原生 OTel Provider 的回调注册接口。
 
 ## 跨进程传递
 

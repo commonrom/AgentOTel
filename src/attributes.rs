@@ -39,7 +39,7 @@ impl From<bool> for AttributeValue {
 
 /// Last valid value wins. Blank keys and non-finite numbers are ignored so all
 /// outputs observe the same data, including JSON which cannot represent NaN.
-#[derive(Clone, Debug, Default, Serialize)]
+#[derive(Clone, Debug, Default, PartialEq, Serialize)]
 #[serde(transparent)]
 pub struct Attributes(BTreeMap<String, AttributeValue>);
 

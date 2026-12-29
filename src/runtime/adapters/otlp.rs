@@ -7,7 +7,8 @@ use opentelemetry_proto::tonic::{
     common::v1::{AnyValue, KeyValue, any_value::Value},
     logs::v1::{LogRecord, ResourceLogs, ScopeLogs, SeverityNumber},
     metrics::v1::{
-        Gauge, Metric, NumberDataPoint, ResourceMetrics, ScopeMetrics, metric, number_data_point,
+        AggregationTemporality, Gauge, Histogram, HistogramDataPoint, Metric, NumberDataPoint,
+        ResourceMetrics, ScopeMetrics, Sum, metric, number_data_point,
     },
     resource::v1::Resource,
     trace::v1::{ResourceSpans, ScopeSpans, Span, span::SpanKind},
@@ -153,19 +154,49 @@ impl OtlpExporter {
                 .partial_success
                 .map(|s| s.rejected_log_records)
             }
-            Signal::Gauge { metric, value } => {
-                let point = NumberDataPoint {
-                    attributes,
+            Signal::Metric {
+                metric,
+                value,
+                start_ns,
+            } => {
+                use crate::{DURATION_BOUNDS_MS, MetricValue};
+                let cumulative = AggregationTemporality::Cumulative as i32;
+                let point = |n, start| NumberDataPoint {
+                    attributes: attributes.clone(),
                     time_unix_nano: r.time_ns,
-                    value: Some(number_data_point::Value::AsInt(*value)),
+                    start_time_unix_nano: start,
+                    value: Some(number_data_point::Value::AsInt(n)),
                     ..Default::default()
+                };
+                let data = match value {
+                    MetricValue::Gauge(n) => metric::Data::Gauge(Gauge {
+                        data_points: vec![point(*n, 0)],
+                    }),
+                    MetricValue::Counter(n) => metric::Data::Sum(Sum {
+                        data_points: vec![point(*n, *start_ns)],
+                        aggregation_temporality: cumulative,
+                        is_monotonic: true,
+                    }),
+                    MetricValue::Histogram(d) => metric::Data::Histogram(Histogram {
+                        data_points: vec![HistogramDataPoint {
+                            attributes,
+                            time_unix_nano: r.time_ns,
+                            start_time_unix_nano: *start_ns,
+                            explicit_bounds: DURATION_BOUNDS_MS.to_vec(),
+                            bucket_counts: d.bucket_counts.to_vec(),
+                            count: d.count,
+                            sum: Some(d.sum),
+                            min: Some(d.min),
+                            max: Some(d.max),
+                            ..Default::default()
+                        }],
+                        aggregation_temporality: cumulative,
+                    }),
                 };
                 let metric = Metric {
                     name: metric.name().to_owned(),
                     unit: metric.unit().to_owned(),
-                    data: Some(metric::Data::Gauge(Gauge {
-                        data_points: vec![point],
-                    })),
+                    data: Some(data),
                     ..Default::default()
                 };
                 let scope = ScopeMetrics {

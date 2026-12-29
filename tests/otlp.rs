@@ -9,7 +9,7 @@ use opentelemetry_proto::tonic::{
         trace::v1::ExportTraceServiceRequest,
     },
     common::v1::{KeyValue, any_value::Value},
-    metrics::v1::metric,
+    metrics::v1::{AggregationTemporality, metric, number_data_point},
     trace::v1::span::SpanKind,
 };
 use prost::Message;
@@ -64,7 +64,10 @@ async fn host() -> Result<()> {
     });
     operation.end();
     otel.log.debug("outside");
-    let turn = otel.trace.start(traces::AGENT_TURN);
+    let turn = otel.trace.start_with(
+        traces::AGENT_TURN,
+        Attributes::new().with("turn.result", "ok"),
+    );
     let call = turn.start_client(spans::SDK_REQUEST);
     call.end();
     turn.end();
@@ -75,10 +78,16 @@ async fn host() -> Result<()> {
     otel.metric.gauge_with(metrics::MODEL_LATENCY, 120, dims);
     otel.metric.gauge_with(metrics::MODEL_TOKENS, 21, dims);
     otel.metric.gauge(metrics::QUEUE_DEPTH, 7);
+    otel.metric.counter_with(metrics::MODEL_REQUESTS, 4, dims);
+    otel.metric.counter_with(metrics::MODEL_REQUESTS, 3, dims);
+    otel.metric
+        .histogram_with(metrics::MODEL_DURATION, 5., dims);
+    otel.metric
+        .histogram_with(metrics::MODEL_DURATION, 6., dims);
     let counts = otel.shutdown()?.unwrap();
     match case.as_str() {
         "all" => {
-            assert!(counts.contains(&("otlp", 8)) && counts.contains(&("model-metrics", 2)));
+            assert!(counts.contains(&("otlp", 12)) && counts.contains(&("model-metrics", 2)));
             #[cfg(feature = "local")]
             assert!(counts.contains(&("local-log", 1)));
         }
@@ -164,10 +173,30 @@ fn loopback_decodes_filtered_otlp_requests_and_real_parentage() -> Result<()> {
             "/primary/metrics" | "/other/metrics" => {
                 let batch = ExportMetricsServiceRequest::decode(bytes)?;
                 let metric = &batch.resource_metrics[0].scope_metrics[0].metrics[0];
-                let Some(metric::Data::Gauge(g)) = &metric.data else {
-                    panic!("not gauge")
+                let cumulative = AggregationTemporality::Cumulative as i32;
+                let attrs = match metric.data.as_ref().unwrap() {
+                    metric::Data::Gauge(g) => &g.data_points[0].attributes,
+                    metric::Data::Sum(s) => {
+                        assert!(s.is_monotonic);
+                        assert_eq!(s.aggregation_temporality, cumulative);
+                        let point = &s.data_points[0];
+                        assert!(point.start_time_unix_nano < point.time_unix_nano);
+                        let expected = if primary.len() == 3 { 4 } else { 7 };
+                        assert_eq!(point.value, Some(number_data_point::Value::AsInt(expected)));
+                        &point.attributes
+                    }
+                    metric::Data::Histogram(h) => {
+                        assert_eq!(h.aggregation_temporality, cumulative);
+                        let d = &h.data_points[0];
+                        assert_eq!(d.explicit_bounds, agent_otel::DURATION_BOUNDS_MS);
+                        assert_eq!(d.bucket_counts.len(), d.explicit_bounds.len() + 1);
+                        assert_eq!(d.count, d.bucket_counts.iter().sum::<u64>());
+                        assert_eq!(d.bucket_counts[1], 1);
+                        assert_eq!(d.sum, Some(if primary.len() == 5 { 5. } else { 11. }));
+                        &d.attributes
+                    }
+                    _ => panic!("unsupported metric type"),
                 };
-                let attrs = &g.data_points[0].attributes;
                 if metric.name == "queue.depth" {
                     assert!(attrs.is_empty())
                 } else {
@@ -186,7 +215,18 @@ fn loopback_decodes_filtered_otlp_requests_and_real_parentage() -> Result<()> {
         }
     }
     assert_eq!(logs_only, 2);
-    assert_eq!(primary, ["model.latency", "model.tokens", "queue.depth"]);
+    assert_eq!(
+        primary,
+        [
+            "model.latency",
+            "model.tokens",
+            "queue.depth",
+            "model.requests",
+            "model.requests",
+            "model.duration",
+            "model.duration"
+        ]
+    );
     assert_eq!(other, primary[..2]);
     assert_eq!(logs.len(), 2);
     assert_eq!(spans.len(), 3);
@@ -208,6 +248,7 @@ fn loopback_decodes_filtered_otlp_requests_and_real_parentage() -> Result<()> {
     assert_eq!(spans[1].kind, SpanKind::Client as i32);
     assert_eq!(spans[1].parent_span_id, spans[2].span_id);
     assert!(spans[2].parent_span_id.is_empty());
+    assert_eq!(text(&spans[2].attributes, "turn.result"), "ok");
     #[cfg(feature = "local")]
     {
         let line: serde_json::Value = serde_json::from_slice(&std::fs::read(file)?)?;

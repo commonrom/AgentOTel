@@ -26,7 +26,7 @@ impl Adapter for Capture {
     fn deliver(&mut self, r: &Record) -> Result<()> {
         let name = match &r.signal {
             Signal::Log { message, .. } => message.clone(),
-            Signal::Gauge { metric, .. } => metric.name().to_owned(),
+            Signal::Metric { metric, .. } => metric.name().to_owned(),
             Signal::Span { operation, .. } => operation.name().to_owned(),
         };
         self.records.lock().unwrap().push(name);
@@ -79,7 +79,7 @@ fn same_name_different_signals_and_empty_subscription_do_not_leak() -> Result<()
     )?;
     dispatcher.register(
         "C",
-        Capture::new(|s, _| matches!(s, Signal::Gauge { metric, .. } if *metric == metrics::MODEL_LATENCY.def)),
+        Capture::new(|s, _| matches!(s, Signal::Metric { metric, .. } if *metric == metrics::MODEL_LATENCY.def)),
     )?;
     dispatcher.register("none", Capture::new(|_, _| false))?;
     dispatcher.publish(log("model.latency"));
@@ -88,9 +88,10 @@ fn same_name_different_signals_and_empty_subscription_do_not_leak() -> Result<()
         dispatcher.publish(Record {
             time_ns: 1,
             attributes: Default::default(),
-            signal: Signal::Gauge {
+            signal: Signal::Metric {
                 metric: metrics::MODEL_LATENCY.def,
-                value,
+                value: crate::MetricValue::Gauge(value),
+                start_ns: 0,
             },
         });
     }
@@ -190,8 +191,10 @@ fn explicit_end_and_early_return_publish_each_span_once_with_its_final_attribute
     fn attempt(sdk: &AgentOTel) -> Result<()> {
         let mut root = sdk.trace.start(traces::AGENT_TURN);
         root.set_attribute("ok", true);
-        let mut child = root.start_span(spans::MODEL_CALL);
-        child.set_attribute("ok", false);
+        let child = root.start_span_with(
+            spans::MODEL_CALL,
+            crate::Attributes::new().with("ok", false),
+        );
         child.end();
         root.set_attribute("ok", false);
         bail!("model error")

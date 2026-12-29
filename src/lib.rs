@@ -6,7 +6,8 @@ mod attributes;
 mod catalog;
 pub use attributes::{AttributeValue, Attributes};
 pub use catalog::{
-    Gauge, GaugeDef, ModelDims, ModelTier, QueueKind, SpanDef, TraceDef, metrics, spans, traces,
+    Counter, Gauge, GaugeDef, Histogram, MetricDef, MetricKind, ModelDims, ModelTier, QueueKind,
+    SpanDef, TraceDef, metrics, spans, traces,
 };
 
 #[cfg(feature = "runtime")]

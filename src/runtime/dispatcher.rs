@@ -125,7 +125,7 @@ impl Dispatcher {
         if self.routes.is_empty() {
             return;
         }
-        if !matches!(record.signal, Signal::Gauge { .. }) {
+        if !matches!(record.signal, Signal::Metric { .. }) {
             record
                 .attributes
                 .insert("journey_id", self.journey_id.clone());

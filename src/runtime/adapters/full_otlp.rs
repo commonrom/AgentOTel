@@ -16,7 +16,7 @@ impl Adapter for FullOtlpAdapter {
         Box::new(move |signal, _| match signal {
             Signal::Log { .. } => logs,
             Signal::Span { .. } => traces,
-            Signal::Gauge { .. } => metrics,
+            Signal::Metric { .. } => metrics,
         })
     }
     fn deliver(&mut self, record: &Record) -> Result<()> {

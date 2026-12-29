@@ -4,7 +4,8 @@ use agent_otel::{metrics, spans, traces};
 fn main() {
     for metric in metrics::ALL {
         println!(
-            "gauge  {} [{}]  {}",
+            "{:?}  {} [{}]  {}",
+            metric.kind(),
             metric.name(),
             metric.unit(),
             metric.dimension_keys().join(", ")
