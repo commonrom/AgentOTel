@@ -118,3 +118,11 @@ pub fn tracer(scope: &'static str) -> SdkTracer {
         Source::Context(source) | Source::Custom(source) => source.tracer(scope),
     }
 }
+
+/// Select a catalog entry for work already started by a native instrumentation
+/// library. The library still owns its span, not the output pipeline.
+#[derive(Debug, Clone, Copy)]
+pub enum Declaration {
+    Trace(crate::TraceDef),
+    Span(crate::SpanDef),
+}
