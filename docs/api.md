@@ -37,3 +37,19 @@ archify finalize architecture docs/architecture.archify.json agentotel.html --qu
 ```
 
 交互图内置跨进程 Trace、日志双投、指标双投等视图。README 引用静态 PNG，不需要运行 JavaScript。
+
+## 长生命周期宿主（0.5）
+
+- 需要在初始化前记录启动身份时调用 `process_journey_id()`，再用 `InitOptions::builder().process_journey()` 绑定同一进程身份。默认模式仍是每次重新创建运行时生成新身份。任何一种都不把远端 Journey 当成本进程身份。
+- 事件循环可以从 `global()` 获取额外租约，消费它的 `into_trace` 或 `into_span` 得到可跨任务持有的句柄。明确结果后 `set_status`，再 `end` 或释放；不要把取消、panic 或未完成一律标记为成功。最后一个持有者释放才排空。仅传播时使用 `RequestContext::instrument` / `in_scope` / `apply_headers`，不需要保留运行时。
+- `native`：使用 `native_metrics()` 接入已有原生仪表，显式 `collect()` 读出累计快照，包括回调、浮点分布和 exemplar。克隆不会注册第二条管线。`native::tracer` 默认只提供原生上下文，不能当作自动导出器。不要把一个读数同时用原生和类型目录记录两次。
+- `directives` 的 `capture_layer` 只供可信宿主适配现有本地格式。原始字段**未脱敏**，在回调内按宿主策略处理，不要原样上传。`local` 的 `storage::Segment` 管理独占文件的整条写入与按容量换段；路径、跨进程锁、索引和删除政策由文件所有者决定。不要让两个 writer 打开同一个段。
+- `otlp` 的 `acknowledged::Destination` 用于已有持久化队列。接收完成策略处理的 OTLP Protobuf 信封，返回拒收数量或明确的重试/拒绝结果，不做内部重放。一个信封只交给一个投递入口。仅同源 HTTPS 或无自定义头的数字回环 HTTP；禁止重定向。默认内存 Adapter 仍使用自己的独立队列与重试策略。
+
+本地执行 `bash scripts/verify_features.sh` 验证九种特性组合，包含原生仪表单独和与所有输出组合的测试。
+
+### 已有本地归档格式
+
+`local` 下可在首次初始化时增加 `log_archive(capacity, write)`。它只订阅日志，容量范围为 1–65536 条，与普通文件和远端队列独立。回调只负责宿主独有的字段布局、文件命名或索引，可与 `storage::Segment` 组合。不需要再安装第二个日志订阅器或排队线程。
+
+回调在独立线程顺序接收 `LogEntry`。消息和属性已执行组件脱敏，仍须在埋点处避免敏感内容。使用条目携带的时间和关联字段，不能在消费线程读取当前上下文。只有已知本地操作能提供其父 ID；远程上下文不能推导出祖先。回调不得持有宿主租约、回调组件、递归记录或无限等待。单条失败不重试、不阻断其他出口；监控 `diagnostics()` 中 `log-archive` 的丢弃和失败数，检查最后一份租约的 `shutdown()` 结果。

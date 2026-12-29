@@ -199,12 +199,21 @@ impl Dispatcher {
         }
     }
     pub(super) fn register<A: Adapter>(&mut self, id: &'static str, adapter: A) -> Result<()> {
+        self.register_bounded(id, adapter, self.limits.queue_capacity)
+    }
+    pub(super) fn register_bounded<A: Adapter>(
+        &mut self,
+        id: &'static str,
+        adapter: A,
+        capacity: usize,
+    ) -> Result<()> {
+        ensure!((1..=65536).contains(&capacity), "invalid queue capacity");
         ensure!(
             !self.routes.iter().any(|r| r.id == id),
             "duplicate output: {id}"
         );
         let subscription = adapter.subscription();
-        let (queue, rx) = sync_channel(self.limits.queue_capacity);
+        let (queue, rx) = sync_channel(capacity);
         let control = Arc::new(Control {
             limits: self.limits,
             ..Default::default()

@@ -5,8 +5,16 @@
 mod adapters;
 #[cfg(feature = "directives")]
 mod bridge;
+#[cfg(feature = "directives")]
+mod capture;
+#[cfg(feature = "directives")]
+pub use capture::{CapturedEvent, capture_layer};
 mod delivery;
 mod dispatcher;
+#[cfg(feature = "local")]
+pub mod storage;
+#[cfg(feature = "local")]
+pub use adapters::archive::LogEntry;
 #[cfg(feature = "directives")]
 pub use bridge::LogLayer;
 pub use delivery::Delivery;
@@ -23,7 +31,9 @@ use crate::{AttributeValue, Attributes, MetricDef, SpanDef, TraceDef};
 use anyhow::Result;
 use dispatcher::Dispatcher;
 pub use dispatcher::{AdapterStats, Item};
-pub use lifecycle::{InitOptions, InitOptionsBuilder, ObservationGuard, global, init};
+pub use lifecycle::{
+    InitOptions, InitOptionsBuilder, ObservationGuard, global, init, process_journey_id,
+};
 pub use log::{Level, Logger};
 pub use metric::{DURATION_BOUNDS_MS, Distribution, MetricValue, Metrics, Snapshot, Timer};
 use opentelemetry::trace::{SpanContext, SpanId, SpanKind};
@@ -57,6 +67,8 @@ enum Signal {
         level: Level,
         message: String,
         context: Option<SpanContext>,
+        #[cfg(feature = "local")]
+        parent: Option<SpanId>,
     },
     Metric {
         metric: MetricDef,
@@ -93,6 +105,8 @@ pub struct AgentOTel {
     pub metric: Metrics,
     pub log: Logger,
     pub trace: Tracer,
+    #[cfg(feature = "native")]
+    native: std::sync::OnceLock<crate::native::PullMetrics>,
     service_name: String,
     instance_id: String,
     dispatcher: Arc<Dispatcher>,
@@ -107,10 +121,27 @@ impl AgentOTel {
             trace: Tracer {
                 dispatcher: dispatcher.clone(),
             },
+            #[cfg(feature = "native")]
+            native: std::sync::OnceLock::new(),
             service_name,
             instance_id,
             dispatcher,
         }
+    }
+
+    /// The one native pull pipeline for this runtime, initialized only on demand.
+    #[cfg(feature = "native")]
+    pub fn native_metrics(&self) -> &crate::native::PullMetrics {
+        self.native.get_or_init(|| {
+            let resource = opentelemetry_sdk::Resource::builder_empty()
+                .with_service_name(self.service_name.clone())
+                .with_attribute(opentelemetry::KeyValue::new(
+                    "service.instance.id",
+                    self.instance_id.clone(),
+                ))
+                .build();
+            crate::native::PullMetrics::isolated(resource)
+        })
     }
 
     pub fn service_name(&self) -> &str {
@@ -147,3 +178,6 @@ fn setting(name: &str) -> Result<Option<String>> {
         Err(_) => anyhow::bail!("{name} must be valid Unicode"),
     }
 }
+
+#[cfg(feature = "otlp")]
+pub use adapters::acknowledged;

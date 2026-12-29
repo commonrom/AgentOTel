@@ -17,6 +17,94 @@ pub mod headers {
     pub const TRACESTATE: &str = "tracestate";
 }
 
+// A detached operation pins the same runtime until it ends. Child guards still
+// borrow the parent. Do not retain an Arc<Dispatcher> without a runtime lease.
+enum Owner<'a> {
+    Parent(&'a Tracer),
+    Lease(super::ObservationGuard),
+}
+
+impl std::ops::Deref for Owner<'_> {
+    type Target = Tracer;
+    fn deref(&self) -> &Tracer {
+        match self {
+            Self::Parent(tracer) => tracer,
+            Self::Lease(runtime) => &runtime.trace,
+        }
+    }
+}
+
+impl super::ObservationGuard {
+    /// Consume this lease to let an operation cross a task or event-loop boundary.
+    /// Drop still completes exactly once. Acquire the lease with `global()`.
+    pub fn into_trace(self, trace: TraceDef) -> ActiveSpan<'static> {
+        ActiveSpan::begin(
+            Owner::Lease(self),
+            Operation::Root(trace),
+            SpanKind::Internal,
+            None,
+        )
+    }
+
+    /// Own the client operation across a request future or reconnect attempt.
+    pub fn into_client(self, span: SpanDef, parent: &RequestContext) -> ActiveSpan<'static> {
+        ActiveSpan::begin(
+            Owner::Lease(self),
+            Operation::Child(span),
+            SpanKind::Client,
+            Some(parent),
+        )
+    }
+
+    /// Mirror a *local* span from the passive native tracer. Call at native start,
+    /// then finish this lease at native end. Never allocate a second identity,
+    /// export a remote parent as local work, or copy raw native attributes.
+    #[cfg(feature = "native")]
+    pub fn adopt_native(
+        self,
+        declaration: crate::native::Declaration,
+        kind: SpanKind,
+        local: &SpanContext,
+        parent: Option<&SpanContext>,
+    ) -> Option<ActiveSpan<'static>> {
+        use crate::native::Declaration;
+        if crate::native::has_custom_tracing()
+            || !local.is_valid()
+            || local.is_remote()
+            || !local.is_sampled()
+            || parent.is_some_and(|p| {
+                !p.is_valid()
+                    || p.trace_id() != local.trace_id()
+                    || p.span_id() == local.span_id()
+                    || !p.is_sampled()
+            })
+        {
+            return None;
+        }
+        let operation = match declaration {
+            Declaration::Trace(t) => Operation::Root(t),
+            Declaration::Span(s) => Operation::Child(s),
+        };
+        Some(ActiveSpan::with_identity(
+            Owner::Lease(self),
+            operation,
+            kind,
+            RequestContext::local(local.clone()),
+            parent.map(SpanContext::span_id),
+        ))
+    }
+
+    /// Continue validated work without borrowing a task-local guard.
+    pub fn into_span(self, span: SpanDef, parent: &RequestContext) -> ActiveSpan<'static> {
+        ActiveSpan::begin(
+            Owner::Lease(self),
+            Operation::Child(span),
+            SpanKind::Internal,
+            Some(parent),
+        )
+    }
+}
+
 pub struct Tracer {
     pub(super) dispatcher: Arc<Dispatcher>,
 }
@@ -96,7 +184,7 @@ pub struct ActiveSpan<'a> {
     identity: RequestContext,
     links: Vec<SpanContext>,
     status: SpanStatus,
-    tracer: &'a Tracer,
+    tracer: Owner<'a>,
     operation: Operation,
     kind: SpanKind,
     attributes: Attributes,
@@ -108,6 +196,15 @@ pub struct ActiveSpan<'a> {
 impl<'a> ActiveSpan<'a> {
     fn new(
         tracer: &'a Tracer,
+        operation: Operation,
+        kind: SpanKind,
+        parent: Option<&RequestContext>,
+    ) -> Self {
+        Self::begin(Owner::Parent(tracer), operation, kind, parent)
+    }
+
+    fn begin(
+        tracer: Owner<'a>,
         operation: Operation,
         kind: SpanKind,
         parent: Option<&RequestContext>,
@@ -125,7 +222,25 @@ impl<'a> ActiveSpan<'a> {
         let identity = RequestContext {
             span: context,
             session,
+            parent: None,
         };
+        Self::with_identity(
+            tracer,
+            operation,
+            kind,
+            identity,
+            parent.map(SpanContext::span_id),
+        )
+    }
+
+    fn with_identity(
+        tracer: Owner<'a>,
+        operation: Operation,
+        kind: SpanKind,
+        mut identity: RequestContext,
+        parent_id: Option<SpanId>,
+    ) -> Self {
+        identity.parent = parent_id;
         Self {
             log: Logger::new(tracer.dispatcher.clone(), Some(identity.clone())),
             identity,
@@ -135,7 +250,7 @@ impl<'a> ActiveSpan<'a> {
             operation,
             kind,
             attributes: Attributes::new(),
-            parent_id: parent.map(SpanContext::span_id),
+            parent_id,
             time_ns: now_ns(),
             started: Instant::now(),
         }
@@ -225,7 +340,7 @@ impl<'a> ActiveSpan<'a> {
     /// ```
     pub fn start_span(&self, span: SpanDef) -> ActiveSpan<'_> {
         ActiveSpan::new(
-            self.tracer,
+            &self.tracer,
             Operation::Child(span),
             SpanKind::Internal,
             Some(&self.identity),
@@ -240,7 +355,7 @@ impl<'a> ActiveSpan<'a> {
 
     pub fn start_client(&self, span: SpanDef) -> ActiveSpan<'_> {
         ActiveSpan::new(
-            self.tracer,
+            &self.tracer,
             Operation::Child(span),
             SpanKind::Client,
             Some(&self.identity),

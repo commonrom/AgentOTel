@@ -13,7 +13,10 @@ use std::{collections::BTreeSet, sync::Arc};
 // than sampled. Enforce field widths and keep all eight bits on round trips.
 fn parse_parent(raw: &str, state: Option<&str>) -> Option<SpanContext> {
     let raw = raw.trim_matches([' ', '\t']);
-    if !(55..=512).contains(&raw.len()) || !raw.bytes().all(|c| c.is_ascii_graphic()) {
+    if raw.contains(',')
+        || !(55..=512).contains(&raw.len())
+        || !raw.bytes().all(|c| c.is_ascii_graphic())
+    {
         return None;
     }
     let mut fields = raw.splitn(5, '-');
@@ -81,6 +84,7 @@ fn parse_state(raw: &str) -> Option<TraceState> {
 pub struct RequestContext {
     pub(super) span: SpanContext,
     pub(super) session: Option<Arc<str>>,
+    pub(super) parent: Option<SpanId>,
 }
 
 impl RequestContext {
@@ -88,6 +92,7 @@ impl RequestContext {
         Self {
             span,
             session: None,
+            parent: None,
         }
     }
 
@@ -98,17 +103,46 @@ impl RequestContext {
             if !sc.is_valid() {
                 return None;
             }
-            let session = cx
-                .get::<Self>()
-                .filter(|ctx| ctx.span == *sc)
-                .and_then(|ctx| ctx.session.clone());
-            Some(Self {
-                span: sc.clone(),
-                session,
-            })
+            Some(
+                cx.get::<Self>()
+                    .filter(|ctx| ctx.span == *sc)
+                    .cloned()
+                    .unwrap_or_else(|| Self::local(sc.clone())),
+            )
         })
     }
 
+    /// Re-enter a validated context without creating a synthetic child or a lease.
+    pub fn in_scope<R>(&self, f: impl FnOnce() -> R) -> R {
+        let _entered = self.scoped().attach();
+        f()
+    }
+    /// Attach only while polling the supplied future, never across a suspension.
+    pub fn instrument<F: Future>(&self, future: F) -> impl Future<Output = F::Output> + use<F> {
+        use opentelemetry::trace::FutureExt;
+        future.with_context(self.scoped())
+    }
+    /// Reuse a native library's validated parent, including its sampling flags.
+    pub fn span_context(&self) -> &SpanContext {
+        &self.span
+    }
+    /// Forward only W3C fields. A journey is process-owned and not learned from a peer.
+    pub fn apply_headers(
+        &self,
+        headers: &mut HeaderMap,
+    ) -> Result<(), http::header::InvalidHeaderValue> {
+        let parent = HeaderValue::from_str(&self.traceparent())?;
+        let state = self
+            .tracestate()
+            .map(|s| HeaderValue::from_str(&s))
+            .transpose()?;
+        headers.insert(headers::TRACEPARENT, parent);
+        headers.remove(headers::TRACESTATE);
+        if let Some(value) = state {
+            headers.insert(headers::TRACESTATE, value);
+        }
+        Ok(())
+    }
     pub fn parse(parent: &str, state: Option<&str>) -> Option<Self> {
         parse_parent(parent, state).map(Self::local)
     }
@@ -131,6 +165,10 @@ impl RequestContext {
     }
     pub fn span_id(&self) -> String {
         self.span.span_id().to_string()
+    }
+    /// Only known for an actual local scope. Never inferred from the wire.
+    pub fn parent_span_id(&self) -> Option<String> {
+        self.parent.map(|id| id.to_string())
     }
     pub fn session_id(&self) -> Option<&str> {
         self.session.as_deref()
@@ -203,19 +241,9 @@ impl Extractor for HttpHeaders<'_> {
 impl ActiveSpan<'_> {
     /// Add the actual span as the parent of the next hop. Replaces stale trace headers only.
     pub fn inject_http(&self, map: &mut HeaderMap) -> Result<(), http::header::InvalidHeaderValue> {
-        let ctx = self.context();
-        let parent = HeaderValue::from_str(&ctx.traceparent())?;
-        let state = ctx
-            .tracestate()
-            .map(|s| HeaderValue::from_str(&s))
-            .transpose()?;
         let journey = HeaderValue::from_str(self.journey_id())?;
-        map.insert(headers::TRACEPARENT, parent);
+        self.context().apply_headers(map)?;
         map.insert(headers::JOURNEY_ID, journey);
-        map.remove(headers::TRACESTATE);
-        if let Some(state) = state {
-            map.insert(headers::TRACESTATE, state);
-        }
         Ok(())
     }
 }
@@ -257,6 +285,7 @@ impl RequestContextStore {
             return false;
         }
         local.span = remote.span;
+        local.parent = None;
         true
     }
     pub fn update_from_headers(&mut self, map: &HeaderMap) -> bool {

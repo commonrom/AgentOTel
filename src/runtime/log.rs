@@ -60,6 +60,8 @@ impl Logger {
             signal: Signal::Log {
                 level,
                 message: crate::privacy::sanitize(message, 8192),
+                #[cfg(feature = "local")]
+                parent: ctx.as_ref().and_then(|c| c.parent),
                 context: ctx.map(|c| c.span),
             },
             attributes,

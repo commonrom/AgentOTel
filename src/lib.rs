@@ -36,11 +36,14 @@ mod catalog;
 mod privacy;
 pub use attributes::{AttributeValue, Attributes};
 pub use catalog::{
-    Counter, Gauge, GaugeDef, Histogram, MetricDef, MetricKind, ModelDims, ModelTier, QueueKind,
-    SpanDef, TraceDef, metrics, spans, traces,
+    Counter, Gauge, GaugeDef, Histogram, MetricDef, MetricKind, ModelDims, ModelTier, NoDimensions,
+    QueueKind, SpanDef, TraceDef, metrics, spans, traces,
 };
 
 #[cfg(feature = "runtime")]
 mod runtime;
 #[cfg(feature = "runtime")]
 pub use runtime::*;
+
+#[cfg(feature = "native")]
+pub mod native;

@@ -1,5 +1,9 @@
 //! Composition root. Each adapter supplies its own pre-encoding subscription.
 #[cfg(feature = "otlp")]
+pub mod acknowledged;
+#[cfg(feature = "local")]
+pub(super) mod archive;
+#[cfg(feature = "otlp")]
 mod full_otlp;
 #[cfg(feature = "local")]
 mod local_log;
@@ -22,7 +26,7 @@ use otlp::OtlpExporter;
 #[cfg(feature = "otlp")]
 use super::setting;
 
-pub(super) fn install(options: &InitOptions, _instance: &str) -> Result<Dispatcher> {
+pub(super) fn install(options: &mut InitOptions, _instance: &str) -> Result<Dispatcher> {
     let mut dispatcher = Dispatcher::with_limits(options.delivery.unwrap_or_default());
     #[cfg(feature = "otlp")]
     if !options.ignore_env && settings::enabled()? {
@@ -67,6 +71,11 @@ pub(super) fn install(options: &InitOptions, _instance: &str) -> Result<Dispatch
                 local_log::LocalLogAdapter::open(&path, &options.service_name, level)?,
             )?;
         }
+    }
+    #[cfg(feature = "local")]
+    if let Some(archive) = options.archive.take() {
+        let capacity = archive.capacity;
+        dispatcher.register_bounded("log-archive", archive, capacity)?;
     }
     Ok(dispatcher)
 }

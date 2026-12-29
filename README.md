@@ -8,7 +8,7 @@ Rust 进程内可观测组件。业务代码只负责记录发生了什么；每
 
 ## 作为 Git 依赖接入
 
-Cargo 包名 `agent-otel`，Rust 路径 `agent_otel`。这是独立的 `0.4.0` 接口，未发布到 crates.io。将下面的占位符替换为已验收的完整提交 SHA。同一进程中的宿主、库和 SDK 应使用完全相同的 Git URL 和 `rev`，避免加载多个运行时。
+Cargo 包名 `agent-otel`，Rust 路径 `agent_otel`。这是独立的 `0.5.0` 接口，未发布到 crates.io。将下面的占位符替换为已验收的完整提交 SHA。同一进程中的宿主、库和 SDK 应使用完全相同的 Git URL 和 `rev`，避免加载多个运行时。
 
 ```toml
 [dependencies]
@@ -16,6 +16,7 @@ agent-otel = { git = "https://github.com/commonrom/AgentOTel.git", rev = "<commi
 ```
 
 - 默认启用 `local` 和 `otlp`。`local` 仅含文件输出，`otlp` 仅含远端输出，两者都包含 `runtime`。
+- 需要原生仪表快照时单独开启 `native`；已有持久化队列可用 `otlp` 的单次确认接口。参见[长生命周期宿主](docs/api.md#长生命周期宿主05)。
 - 只负责上下文传递的 SDK 可使用 `default-features = false, features = ["runtime"]`。SDK 使用宿主传入的 `&AgentOTel` 或 `global()`，不自行初始化导出器。
 - 不启用任何 feature 时只保留声明目录和属性类型。用 `cargo run --locked --no-default-features --example catalog` 查看当前声明。
 
@@ -132,3 +133,7 @@ cargo test --locked
 ```
 
 可用 `python3 scripts/verify_git.py <完整提交SHA>` 从公开远端构建两个独立 Rust 消费项目。测试用本机回环接收并独立解码 OTLP 请求，验证订阅重叠、上下文隔离、父子关系、文件输出和禁用端点。测试不需要生产 Collector。
+
+### 复用已有的原生埋点
+
+启用 `native` 的宿主可以在原生埋点开始时用 `global()?.adopt_native(...)` 取得与原生 Span 同一身份的输出租约，结束时消费租约或释放。只使用目录中的类型和显式给出的属性，不复制原生字段。只接受未安装自定义导出器的本地已采样上下文；不把远端父级当成本机操作。不要再通过其他渠道导出同一条 Span。`into_client` 用于跨异步边界持有一次客户端操作，下一次尝试应另起操作。

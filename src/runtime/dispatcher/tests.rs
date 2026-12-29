@@ -42,6 +42,8 @@ fn log(message: &str) -> Record {
         signal: Signal::Log {
             level: Level::Info,
             context: None,
+            #[cfg(feature = "local")]
+            parent: None,
             message: message.into(),
         },
     }
