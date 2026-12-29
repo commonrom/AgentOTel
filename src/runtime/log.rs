@@ -53,13 +53,13 @@ impl Logger {
     fn emit(&self, level: Level, message: String, mut attributes: Attributes) {
         let ctx = self.context.clone().or_else(RequestContext::current);
         if let Some(id) = ctx.as_ref().and_then(RequestContext::session_id) {
-            attributes.insert("session_id", id);
+            attributes.insert_reserved("session_id", id);
         }
         self.dispatcher.publish(Record {
             time_ns: now_ns(),
             signal: Signal::Log {
                 level,
-                message,
+                message: crate::privacy::sanitize(message, 8192),
                 context: ctx.map(|c| c.span),
             },
             attributes,

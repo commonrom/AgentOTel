@@ -23,14 +23,15 @@ impl Adapter for Capture {
         Box::new(self.subscription)
     }
 
-    fn deliver(&mut self, r: &Record) -> Result<()> {
+    fn deliver(&mut self, batch: &[Arc<Record>], _: &super::Control) -> Result<usize> {
+        let r = &batch[0];
         let name = match &r.signal {
             Signal::Log { message, .. } => message.clone(),
             Signal::Metric { metric, .. } => metric.name().to_owned(),
             Signal::Span { operation, .. } => operation.name().to_owned(),
         };
         self.records.lock().unwrap().push(name);
-        Ok(())
+        Ok(1)
     }
 }
 
@@ -104,7 +105,7 @@ fn failure_is_reported_after_other_outputs_drain() -> Result<()> {
         fn subscription(&self) -> Subscription {
             Box::new(|_, _| true)
         }
-        fn deliver(&mut self, _: &Record) -> Result<()> {
+        fn deliver(&mut self, _: &[Arc<Record>], _: &super::Control) -> Result<usize> {
             bail!("offline")
         }
     }
@@ -132,11 +133,11 @@ fn full_queue_does_not_block_other_routes() -> Result<()> {
         fn subscription(&self) -> Subscription {
             Box::new(|_, _| true)
         }
-        fn deliver(&mut self, _: &Record) -> Result<()> {
+        fn deliver(&mut self, _: &[Arc<Record>], _: &super::Control) -> Result<usize> {
             if let Some(rx) = self.0.take() {
                 rx.recv_timeout(std::time::Duration::from_secs(2))?;
             }
-            Ok(())
+            Ok(1)
         }
     }
     let (release, blocked) = mpsc::channel();

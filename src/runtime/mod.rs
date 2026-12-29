@@ -3,7 +3,13 @@
 #![cfg_attr(not(any(feature = "local", feature = "otlp")), allow(dead_code))]
 #[cfg(any(feature = "local", feature = "otlp"))]
 mod adapters;
+#[cfg(feature = "directives")]
+mod bridge;
+mod delivery;
 mod dispatcher;
+#[cfg(feature = "directives")]
+pub use bridge::LogLayer;
+pub use delivery::Delivery;
 mod lifecycle;
 mod log;
 mod metric;
@@ -130,5 +136,14 @@ impl AgentOTel {
         Arc::try_unwrap(self.dispatcher)
             .map_err(|_| anyhow::anyhow!("signal handles still in use"))?
             .finish()
+    }
+}
+
+fn setting(name: &str) -> Result<Option<String>> {
+    match std::env::var(name) {
+        Ok(s) if s.trim().is_empty() => Ok(None),
+        Ok(s) => Ok(Some(s)),
+        Err(std::env::VarError::NotPresent) => Ok(None),
+        Err(_) => anyhow::bail!("{name} must be valid Unicode"),
     }
 }

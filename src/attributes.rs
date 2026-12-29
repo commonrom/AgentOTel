@@ -55,32 +55,27 @@ impl Attributes {
     }
 
     pub fn insert(&mut self, key: &str, value: impl Into<AttributeValue>) {
-        let value = value.into();
-        if key.trim().is_empty() || matches!(value, AttributeValue::Float(v) if !v.is_finite()) {
+        if key.trim().is_empty()
+            || key.len() > 128
+            || key.chars().any(char::is_control)
+            || (self.0.len() >= 48 && !self.0.contains_key(key))
+        {
             return;
         }
-        // A last line of defense for structured fields; free text must be safe at source.
-        let normalized = key.to_ascii_lowercase().replace(['.', '-'], "_");
-        let sensitive = normalized == "token"
-            || normalized.ends_with("_token")
-            || [
-                "authorization",
-                "cookie",
-                "password",
-                "secret",
-                "access_token",
-                "auth_token",
-                "refresh_token",
-                "api_key",
-                "apikey",
-                "private_key",
-            ]
-            .iter()
-            .any(|part| normalized.contains(part));
-        let value = if sensitive {
-            AttributeValue::Text("[REDACTED]".into())
-        } else {
-            value
+        self.insert_reserved(key, value);
+    }
+
+    // Correlation and identity fields cannot be crowded out by application fields.
+    pub(crate) fn insert_reserved(&mut self, key: &str, value: impl Into<AttributeValue>) {
+        let value = match value.into() {
+            AttributeValue::Float(v) if !v.is_finite() => return,
+            _ if crate::privacy::protected(key) => {
+                AttributeValue::Text(crate::privacy::MASK.into())
+            }
+            AttributeValue::Text(text) => {
+                AttributeValue::Text(crate::privacy::sanitize(text, 1024))
+            }
+            other => other,
         };
         self.0.insert(key.to_owned(), value);
     }

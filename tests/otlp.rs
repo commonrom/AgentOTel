@@ -22,6 +22,7 @@ fn child(case: &str) -> Result<Command> {
     cmd.args(["--exact", "host", "--nocapture"])
         .env_clear()
         .env("TEST_CASE", case)
+        .env("CODEAGENT_OTEL_BATCH_SIZE", "1")
         .env("CODEAGENT_OTEL_ENABLED", "true");
     Ok(cmd)
 }

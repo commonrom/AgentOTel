@@ -11,32 +11,29 @@ mod metric_otlp;
 mod otlp;
 #[cfg(feature = "otlp")]
 mod settings;
+#[cfg(feature = "otlp")]
+mod transport;
 
 use super::{InitOptions, dispatcher::Dispatcher};
 use anyhow::Result;
 #[cfg(feature = "otlp")]
 use otlp::OtlpExporter;
 
-pub(super) fn setting(name: &str) -> Result<Option<String>> {
-    match std::env::var(name) {
-        Ok(s) if s.trim().is_empty() => Ok(None),
-        Ok(s) => Ok(Some(s)),
-        Err(std::env::VarError::NotPresent) => Ok(None),
-        Err(_) => anyhow::bail!("{name} must be valid Unicode"),
-    }
-}
+#[cfg(feature = "otlp")]
+use super::setting;
 
 pub(super) fn install(options: &InitOptions, _instance: &str) -> Result<Dispatcher> {
-    let mut dispatcher = Dispatcher::default();
+    let mut dispatcher = Dispatcher::with_limits(options.delivery.unwrap_or_default());
     #[cfg(feature = "otlp")]
     if !options.ignore_env && settings::enabled()? {
         let (full, model) = settings::destinations()?;
+        let resource = settings::resource(&options.service_name, _instance)?;
         if let Some(config) = full {
-            let exporter = OtlpExporter::new(config, &options.service_name, _instance);
+            let exporter = OtlpExporter::new(config, &resource);
             dispatcher.register("otlp", full_otlp::FullOtlpAdapter(exporter))?;
         }
         if let Some(config) = model {
-            let exporter = OtlpExporter::new(config, &options.service_name, _instance);
+            let exporter = OtlpExporter::new(config, &resource);
             dispatcher.register("model-metrics", metric_otlp::MetricOtlpAdapter(exporter))?;
         }
     }
@@ -45,12 +42,29 @@ pub(super) fn install(options: &InitOptions, _instance: &str) -> Result<Dispatch
         let path = match &options.local_log {
             Some(p) => Some(p.clone()),
             None if options.ignore_env => None,
-            None => setting("CODEAGENT_OTEL_LOCAL_LOG")?.map(Into::into),
+            None => super::setting("CODEAGENT_OTEL_LOCAL_LOG")?.map(Into::into),
         };
         if let Some(path) = path {
+            use super::Level;
+            let configured = if options.ignore_env {
+                None
+            } else {
+                super::setting("CODEAGENT_OTEL_LOCAL_LEVEL")?
+            };
+            let level = match configured
+                .as_deref()
+                .map(str::to_ascii_uppercase)
+                .as_deref()
+            {
+                None | Some("INFO") => Level::Info,
+                Some("WARN") => Level::Warn,
+                Some("ERROR") => Level::Error,
+                Some("DEBUG") => Level::Debug,
+                _ => anyhow::bail!("invalid CODEAGENT_OTEL_LOCAL_LEVEL"),
+            };
             dispatcher.register(
                 "local-log",
-                local_log::LocalLogAdapter::open(&path, &options.service_name)?,
+                local_log::LocalLogAdapter::open(&path, &options.service_name, level)?,
             )?;
         }
     }

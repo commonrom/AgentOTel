@@ -3,8 +3,8 @@ use anyhow::{Result, ensure};
 use std::{
     sync::{
         Arc, OnceLock,
-        atomic::{AtomicUsize, Ordering},
-        mpsc::{SyncSender, sync_channel},
+        atomic::AtomicUsize,
+        mpsc::{Receiver, SyncSender, sync_channel},
     },
     thread::{self, JoinHandle},
     time::{Duration, Instant},
@@ -47,105 +47,185 @@ mod tests;
 // Read once at registration. Matching runs before the record goes to a worker.
 pub(super) type Subscription = Box<dyn Fn(Item<'_>, &Attributes) -> bool + Send + Sync>;
 
-/// The dispatcher invokes `deliver` only for records accepted by this subscription.
-/// A write failure must return an error, not stop another adapter or change its data.
+use super::Delivery;
+use std::sync::atomic::Ordering::Relaxed;
+
+/// Deliver a homogeneous batch. Return the number accepted; partial acceptance
+/// is final. A non-batching adapter always gets exactly one record.
 pub(super) trait Adapter: Send + 'static {
+    const BATCHED: bool = false;
     fn subscription(&self) -> Subscription;
-    fn deliver(&mut self, record: &Record) -> Result<()>;
+    fn deliver(&mut self, batch: &[Arc<Record>], control: &Control) -> Result<usize>;
 }
 
-/// Live, non-blocking counters. A dropped record was never accepted by this worker.
+/// Best-effort concurrent counters. `pending` includes in-flight deliveries.
 #[derive(Clone, Debug)]
 pub struct AdapterStats {
     pub id: &'static str,
     pub dropped: usize,
     pub delivered: usize,
     pub failed: usize,
+    pub pending: usize,
+    pub batches: usize,
+    pub attempts: usize,
+    pub retries: usize,
 }
 
 #[derive(Default)]
-struct Progress {
+pub(super) struct Control {
+    pub(super) limits: Delivery,
+    deadline: OnceLock<Instant>,
     delivered: AtomicUsize,
     failed: AtomicUsize,
-    closing: OnceLock<Instant>,
+    dropped: AtomicUsize,
+    queued: AtomicUsize,
+    batches: AtomicUsize,
+    attempts: AtomicUsize,
+    retries: AtomicUsize,
+}
+impl Control {
+    fn remaining(&self) -> Result<Duration> {
+        let remaining = self.deadline.get().map_or(Duration::MAX, |at| {
+            at.saturating_duration_since(Instant::now())
+        });
+        ensure!(!remaining.is_zero(), "shutdown drain deadline exceeded");
+        Ok(remaining)
+    }
+    #[cfg(feature = "otlp")]
+    pub(super) fn before_request(&self, at: Instant, retry: bool) -> Result<Duration> {
+        loop {
+            let wait = at.saturating_duration_since(Instant::now());
+            let remaining = self.remaining()?;
+            ensure!(wait < remaining, "retry or rate limit exceeds drain budget");
+            if wait.is_zero() {
+                self.attempts.fetch_add(1, Relaxed);
+                if retry {
+                    self.retries.fetch_add(1, Relaxed);
+                }
+                return Ok(remaining.min(Duration::from_millis(self.limits.request_timeout_ms)));
+            }
+            thread::sleep(wait.min(Duration::from_millis(10)));
+        }
+    }
+    fn snapshot(&self, id: &'static str) -> AdapterStats {
+        let delivered = self.delivered.load(Relaxed);
+        let failed = self.failed.load(Relaxed);
+        AdapterStats {
+            id,
+            delivered,
+            failed,
+            dropped: self.dropped.load(Relaxed),
+            pending: self.queued.load(Relaxed).saturating_sub(delivered + failed),
+            batches: self.batches.load(Relaxed),
+            attempts: self.attempts.load(Relaxed),
+            retries: self.retries.load(Relaxed),
+        }
+    }
+}
+
+fn run(
+    mut adapter: impl Adapter,
+    rx: Receiver<Arc<Record>>,
+    control: Arc<Control>,
+    batched: bool,
+) -> Result<usize> {
+    let limits = control.limits;
+    let size = if batched { limits.batch_size } else { 1 };
+    let mut batch = Vec::with_capacity(size);
+    let mut first_error = None;
+    while let Ok(first) = rx.recv() {
+        batch.clear();
+        batch.push(first);
+        let until = Instant::now() + Duration::from_millis(limits.batch_wait_ms);
+        while batch.len() < size {
+            let wait = until.saturating_duration_since(Instant::now());
+            let Ok(next) = rx.recv_timeout(wait) else {
+                break;
+            };
+            batch.push(next);
+        }
+        // Never mix signal paths. Keep order within each route and each signal.
+        for chunk in batch
+            .chunk_by(|a, b| std::mem::discriminant(&a.signal) == std::mem::discriminant(&b.signal))
+        {
+            control.remaining()?;
+            control.batches.fetch_add(1, Relaxed);
+            let accepted = match adapter.deliver(chunk, &control) {
+                Ok(n) if n == chunk.len() => n,
+                Ok(n) => {
+                    first_error.get_or_insert_with(|| anyhow::anyhow!("receiver rejected records"));
+                    n.min(chunk.len())
+                }
+                Err(err) => {
+                    first_error.get_or_insert(err);
+                    0
+                }
+            };
+            control.delivered.fetch_add(accepted, Relaxed);
+            control.failed.fetch_add(chunk.len() - accepted, Relaxed);
+        }
+        batch.clear();
+    }
+    if let Some(err) = first_error {
+        return Err(err);
+    }
+    Ok(control.delivered.load(Relaxed))
 }
 
 struct Route {
     id: &'static str,
     subscription: Subscription,
     queue: SyncSender<Arc<Record>>,
-    rejected: AtomicUsize,
-    progress: Arc<Progress>,
+    control: Arc<Control>,
     worker: JoinHandle<Result<usize>>,
 }
 
 pub(super) struct Dispatcher {
     pub(super) journey_id: String,
+    limits: Delivery,
     routes: Vec<Route>,
 }
-
 impl Default for Dispatcher {
     fn default() -> Self {
+        Self::with_limits(Delivery::default())
+    }
+}
+impl Dispatcher {
+    pub(super) fn with_limits(limits: Delivery) -> Self {
         Self {
             journey_id: uuid::Uuid::new_v4().to_string(),
+            limits,
             routes: Vec::new(),
         }
     }
-}
-
-impl Dispatcher {
-    pub(super) fn register(&mut self, id: &'static str, mut adapter: impl Adapter) -> Result<()> {
+    pub(super) fn register<A: Adapter>(&mut self, id: &'static str, adapter: A) -> Result<()> {
         ensure!(
             !self.routes.iter().any(|r| r.id == id),
             "duplicate output: {id}"
         );
         let subscription = adapter.subscription();
-        let (queue, rx) = sync_channel::<Arc<Record>>(128);
-        let progress = Arc::new(Progress::default());
-        let stats = progress.clone();
-        let worker = thread::Builder::new().name(id.into()).spawn(move || {
-            let mut first_error = None;
-            for record in rx {
-                if stats
-                    .closing
-                    .get()
-                    .is_some_and(|t| t.elapsed() > Duration::from_secs(3))
-                {
-                    anyhow::bail!("shutdown drain deadline exceeded");
-                }
-                // An individual write failure must not prevent draining this or other routes.
-                match adapter.deliver(&record) {
-                    Ok(()) => {
-                        stats.delivered.fetch_add(1, Ordering::Relaxed);
-                    }
-                    Err(e) => {
-                        stats.failed.fetch_add(1, Ordering::Relaxed);
-                        first_error.get_or_insert(e);
-                    }
-                }
-            }
-            first_error.map_or(Ok(stats.delivered.load(Ordering::Relaxed)), Err)
-        })?;
+        let (queue, rx) = sync_channel(self.limits.queue_capacity);
+        let control = Arc::new(Control {
+            limits: self.limits,
+            ..Default::default()
+        });
+        let state = control.clone();
+        let worker = thread::Builder::new()
+            .name(id.into())
+            .spawn(move || run(adapter, rx, state, A::BATCHED))?;
         self.routes.push(Route {
             id,
             subscription,
             queue,
-            rejected: AtomicUsize::new(0),
-            progress,
+            control,
             worker,
         });
         Ok(())
     }
-
     pub(super) fn diagnostics(&self) -> Vec<AdapterStats> {
         self.routes
             .iter()
-            .map(|r| AdapterStats {
-                id: r.id,
-                dropped: r.rejected.load(Ordering::Relaxed),
-                delivered: r.progress.delivered.load(Ordering::Relaxed),
-                failed: r.progress.failed.load(Ordering::Relaxed),
-            })
+            .map(|r| r.control.snapshot(r.id))
             .collect()
     }
 
@@ -160,7 +240,7 @@ impl Dispatcher {
     }
     fn enrich(&self, item: Item<'_>, attrs: &mut Attributes) {
         if !matches!(item, Item::Metric(_)) {
-            attrs.insert("journey_id", self.journey_id.clone());
+            attrs.insert_reserved("journey_id", self.journey_id.clone());
         }
     }
     pub(super) fn preview(&self, item: Item<'_>, attrs: &Attributes) -> Vec<&'static str> {
@@ -178,34 +258,48 @@ impl Dispatcher {
         let record = Arc::new(record);
         for route in self.matches(Item::from(&record.signal), &record.attributes) {
             if route.queue.try_send(record.clone()).is_err() {
-                route.rejected.fetch_add(1, Ordering::Relaxed);
+                route.control.dropped.fetch_add(1, Relaxed);
+            } else {
+                route.control.queued.fetch_add(1, Relaxed);
             }
         }
     }
 
-    /// Drain all workers before reporting any errors. No automatic retries.
+    /// Signal every worker before waiting; one offline receiver cannot hold another open.
     pub(super) fn finish(self) -> Result<Vec<(&'static str, usize)>> {
-        for route in &self.routes {
-            let _ = route.progress.closing.set(Instant::now());
-        }
+        let until = Instant::now() + Duration::from_millis(self.limits.shutdown_timeout_ms);
+        let workers: Vec<_> = self
+            .routes
+            .into_iter()
+            .map(|route| {
+                let _ = route.control.deadline.set(until);
+                drop(route.queue);
+                (route.id, route.control, route.worker)
+            })
+            .collect();
         let mut results = Vec::new();
         let mut errors = Vec::new();
-        for Route {
-            id,
-            queue,
-            rejected,
-            worker,
-            ..
-        } in self.routes
-        {
-            drop(queue);
-            let rejected = rejected.into_inner();
-            if rejected > 0 {
-                errors.push(format!("{id}: {rejected} records not queued"));
+        for (id, control, worker) in workers {
+            let dropped = control.dropped.load(Relaxed);
+            if dropped > 0 {
+                errors.push(format!("{id}: {dropped} records not queued"));
+            }
+            while !worker.is_finished() && Instant::now() < until {
+                thread::sleep(Duration::from_millis(1));
+            }
+            if !worker.is_finished() {
+                errors.push(format!(
+                    "{id}: shutdown deadline exceeded ({} pending)",
+                    control.snapshot(id).pending
+                ));
+                continue;
             }
             match worker.join() {
-                Ok(Ok(count)) => results.push((id, count)),
-                Ok(Err(e)) => errors.push(format!("{id}: {e:#}")),
+                Ok(Ok(n)) => results.push((id, n)),
+                Ok(Err(err)) => errors.push(format!(
+                    "{id}: {err:#} ({} failed)",
+                    control.failed.load(Relaxed)
+                )),
                 Err(_) => errors.push(format!("{id}: worker panicked")),
             }
         }

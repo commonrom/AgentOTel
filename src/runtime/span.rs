@@ -254,7 +254,8 @@ impl Drop for ActiveSpan<'_> {
             return;
         }
         if let Some(session) = self.identity.session.clone() {
-            self.attributes.insert("session_id", session.as_ref());
+            self.attributes
+                .insert_reserved("session_id", session.as_ref());
         }
         self.tracer.dispatcher.publish(Record {
             time_ns: self.time_ns,

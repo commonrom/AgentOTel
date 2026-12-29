@@ -53,6 +53,7 @@ fn endpoint(name: &str) -> Result<Option<Url>> {
 }
 
 fn parse_headers(raw: &str) -> Result<HeaderMap> {
+    ensure!(raw.len() <= 65536, "headers exceed 64 KiB");
     let entries: BTreeMap<String, String> = serde_json::from_str(raw)
         .map_err(|_| anyhow!("headers must be a JSON object of strings"))?;
     let mut headers = HeaderMap::new();
@@ -116,6 +117,13 @@ impl Destinations {
             );
         }
         if let Some(path) = read("CA_FILE")? {
+            ensure!(
+                [&self.logs, &self.traces, &self.metrics]
+                    .into_iter()
+                    .flatten()
+                    .all(|url| url.scheme() == "https"),
+                "custom roots require HTTPS"
+            );
             self.ca = Some(Certificate::from_pem(&fs::read(path)?)?);
         }
         Ok(Some(self))
@@ -123,6 +131,12 @@ impl Destinations {
 }
 
 pub(super) fn destinations() -> Result<(Option<Destinations>, Option<Destinations>)> {
+    if let Some(protocol) = setting("OTEL_EXPORTER_OTLP_PROTOCOL")? {
+        ensure!(
+            protocol == "http/protobuf",
+            "only OTLP HTTP/protobuf is supported"
+        );
+    }
     let full = Destinations {
         logs: endpoint("CODEAGENT_OTEL_LOGS_ENDPOINT")?,
         metrics: endpoint("CODEAGENT_OTEL_METRICS_ENDPOINT")?,
@@ -140,4 +154,36 @@ pub(super) fn destinations() -> Result<(Option<Destinations>, Option<Destination
         "remote export enabled without an endpoint"
     );
     Ok((full, model))
+}
+
+pub(super) fn resource(service: &str, instance: &str) -> Result<crate::Attributes> {
+    let mut attrs = crate::Attributes::new();
+    if let Some(raw) = setting("OTEL_RESOURCE_ATTRIBUTES")? {
+        ensure!(raw.len() <= 16384, "resource attributes exceed 16 KiB");
+        for entry in raw.split(',').filter(|e| !e.trim().is_empty()) {
+            let (key, value) = entry
+                .split_once('=')
+                .ok_or_else(|| anyhow!("invalid resource attribute"))?;
+            let key = key.trim();
+            ensure!(
+                !key.is_empty()
+                    && key
+                        .bytes()
+                        .all(|b| b.is_ascii_alphanumeric() || b"._-".contains(&b)),
+                "invalid resource key"
+            );
+            attrs.insert(key, value.trim());
+        }
+    }
+    for (name, key) in [
+        ("OTEL_SERVICE_VERSION", "service.version"),
+        ("OTEL_DEPLOYMENT_ENVIRONMENT", "deployment.environment.name"),
+    ] {
+        if let Some(value) = setting(name)? {
+            attrs.insert_reserved(key, value);
+        }
+    }
+    attrs.insert_reserved("service.name", service);
+    attrs.insert_reserved("service.instance.id", instance);
+    Ok(attrs)
 }

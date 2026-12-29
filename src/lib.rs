@@ -4,6 +4,7 @@
 
 mod attributes;
 mod catalog;
+mod privacy;
 pub use attributes::{AttributeValue, Attributes};
 pub use catalog::{
     Counter, Gauge, GaugeDef, Histogram, MetricDef, MetricKind, ModelDims, ModelTier, QueueKind,

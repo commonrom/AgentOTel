@@ -11,6 +11,7 @@ use uuid::Uuid;
 pub struct InitOptions {
     pub(super) service_name: String,
     pub(super) instance_id: Option<String>,
+    pub(super) delivery: Option<super::Delivery>,
     pub(super) ignore_env: bool,
     #[cfg(feature = "local")]
     pub(super) local_log: Option<std::path::PathBuf>,
@@ -30,6 +31,11 @@ impl InitOptionsBuilder {
     }
     pub fn instance_id(mut self, id: impl Into<String>) -> Self {
         self.0.instance_id = Some(id.into());
+        self
+    }
+    /// Explicit numeric limits replace all environment-based delivery tuning.
+    pub fn delivery(mut self, options: super::Delivery) -> Self {
+        self.0.delivery = Some(options);
         self
     }
     /// Explicit file destination; takes precedence over CODEAGENT_OTEL_LOCAL_LOG.
@@ -62,6 +68,17 @@ impl Deref for ObservationGuard {
 }
 
 impl ObservationGuard {
+    pub(super) fn acquire(runtime: &Weak<AgentOTel>) -> Option<Self> {
+        runtime.upgrade().map(|r| Self(Some(r)))
+    }
+    /// A non-owning `tracing` event layer. For example `application=info,application::io=warn`.
+    #[cfg(feature = "directives")]
+    pub fn log_layer(&self, targets: &str) -> Result<super::LogLayer> {
+        super::LogLayer::new(
+            Arc::downgrade(self.0.as_ref().expect("live runtime lease")),
+            targets,
+        )
+    }
     pub fn runtime(&self) -> &AgentOTel {
         self
     }
@@ -89,11 +106,14 @@ impl Drop for ObservationGuard {
 
 /// Borrow the existing runtime without initializing a new exporter or changing config.
 pub fn global() -> Option<ObservationGuard> {
-    PROCESS
-        .lock()
-        .unwrap_or_else(|e| e.into_inner())
-        .upgrade()
-        .map(|r| ObservationGuard(Some(r)))
+    ObservationGuard::acquire(&PROCESS.lock().unwrap_or_else(|e| e.into_inner()))
+}
+
+fn valid_identity(value: &str) -> bool {
+    !value.trim().is_empty()
+        && value.len() <= 256
+        && !value.chars().any(char::is_control)
+        && crate::privacy::sanitize(value.to_owned(), 256) == value
 }
 
 /// Start or reuse a process runtime. Conflicting service/instance identities are rejected.
@@ -101,13 +121,13 @@ pub fn init(mut options: InitOptions) -> Result<ObservationGuard> {
     let mut registry = PROCESS.lock().unwrap_or_else(|e| e.into_inner());
     #[cfg(feature = "otlp")]
     if !options.ignore_env
-        && let Some(service) = super::adapters::setting("OTEL_SERVICE_NAME")?
+        && let Some(service) = super::setting("OTEL_SERVICE_NAME")?
     {
         options.service_name = service;
     }
     ensure!(
-        !options.service_name.trim().is_empty(),
-        "service.name cannot be empty"
+        valid_identity(&options.service_name),
+        "invalid service.name"
     );
     if let Some(runtime) = registry.upgrade() {
         ensure!(
@@ -120,11 +140,18 @@ pub fn init(mut options: InitOptions) -> Result<ObservationGuard> {
         );
         return Ok(ObservationGuard(Some(runtime)));
     }
+    let read_limits = !options.ignore_env && options.delivery.is_none();
+    options.delivery = Some(
+        options
+            .delivery
+            .unwrap_or_default()
+            .validated(read_limits)?,
+    );
     let instance = options
         .instance_id
         .take()
         .unwrap_or_else(|| Uuid::new_v4().to_string());
-    ensure!(!instance.trim().is_empty(), "instance ID cannot be empty");
+    ensure!(valid_identity(&instance), "invalid instance ID");
     #[cfg(any(feature = "local", feature = "otlp"))]
     let dispatcher = super::adapters::install(&options, &instance)?;
     #[cfg(not(any(feature = "local", feature = "otlp")))]

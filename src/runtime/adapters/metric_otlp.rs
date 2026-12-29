@@ -1,7 +1,7 @@
 use super::OtlpExporter;
 use crate::runtime::{
     Item, Record,
-    dispatcher::{Adapter, Subscription},
+    dispatcher::{Adapter, Control, Subscription},
     metrics,
 };
 use anyhow::Result;
@@ -9,6 +9,7 @@ use anyhow::Result;
 pub(super) struct MetricOtlpAdapter(pub OtlpExporter);
 
 impl Adapter for MetricOtlpAdapter {
+    const BATCHED: bool = true;
     fn subscription(&self) -> Subscription {
         Box::new(|signal, _| {
             matches!(signal, Item::Metric(metric)
@@ -16,7 +17,7 @@ impl Adapter for MetricOtlpAdapter {
         })
     }
 
-    fn deliver(&mut self, record: &Record) -> Result<()> {
-        self.0.export(record)
+    fn deliver(&mut self, batch: &[std::sync::Arc<Record>], control: &Control) -> Result<usize> {
+        self.0.export(batch, control)
     }
 }

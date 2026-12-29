@@ -1,13 +1,14 @@
 use super::OtlpExporter;
 use crate::runtime::{
     Item, Record,
-    dispatcher::{Adapter, Subscription},
+    dispatcher::{Adapter, Control, Subscription},
 };
 use anyhow::Result;
 
 pub(super) struct FullOtlpAdapter(pub OtlpExporter);
 
 impl Adapter for FullOtlpAdapter {
+    const BATCHED: bool = true;
     fn subscription(&self) -> Subscription {
         let destinations = &self.0.config;
         let logs = destinations.logs.is_some();
@@ -19,7 +20,7 @@ impl Adapter for FullOtlpAdapter {
             Item::Metric(_) => metrics,
         })
     }
-    fn deliver(&mut self, record: &Record) -> Result<()> {
-        self.0.export(record)
+    fn deliver(&mut self, batch: &[std::sync::Arc<Record>], control: &Control) -> Result<usize> {
+        self.0.export(batch, control)
     }
 }
