@@ -1,5 +1,7 @@
 //! Composition root. Each adapter supplies its own pre-encoding subscription.
 #[cfg(feature = "otlp")]
+pub mod acknowledged;
+#[cfg(feature = "otlp")]
 mod full_otlp;
 #[cfg(feature = "local")]
 mod local_log;

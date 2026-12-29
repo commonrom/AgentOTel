@@ -107,8 +107,20 @@ impl QueueKind {
     }
 }
 
+/// No dynamic labels are permitted on process-wide counters.
+#[derive(Debug, Clone, Copy)]
+pub struct NoDimensions;
+impl NoDimensions {
+    const KEYS: &'static [&'static str] = &[];
+    fn attributes(self) -> Attributes {
+        Attributes::new()
+    }
+}
+
 pub mod metrics {
-    use super::{Counter, Gauge, Histogram, MetricDef, MetricKind, ModelDims, QueueKind};
+    use super::{
+        Counter, Gauge, Histogram, MetricDef, MetricKind, ModelDims, NoDimensions, QueueKind,
+    };
 
     macro_rules! instruments {
         ($($id:ident => $kind:ident($name:literal, $unit:literal, $dims:ident)),+ $(,)?) => {
@@ -120,6 +132,8 @@ pub mod metrics {
         };
     }
     instruments! {
+        PROCESS_STARTS => Counter("process.starts", "{start}", NoDimensions),
+        INTERACTIONS => Counter("ui.interactions", "{interaction}", NoDimensions),
         MODEL_LATENCY => Gauge("model.latency", "ms", ModelDims),
         MODEL_TOKENS => Gauge("model.tokens", "{token}", ModelDims),
         QUEUE_DEPTH => Gauge("queue.depth", "{item}", QueueKind),
@@ -145,6 +159,9 @@ macro_rules! operations {
 
 operations!(traces: TraceDef {
     AGENT_TURN => "agent.turn",
+    STARTUP => "process.startup",
+    BACKGROUND => "process.background",
+    UI_ACTION => "ui.action",
     TUI_RENDER => "tui.render",
 });
 operations!(spans: SpanDef {
@@ -152,5 +169,7 @@ operations!(spans: SpanDef {
     SDK_REQUEST => "sdk.request",
     HANDLE_REQUEST => "request.handle",
     TOOL_CALL => "tool.call",
+    SESSION_CREATE => "session.create",
+    RECONNECT => "stream.reconnect",
     DRAW_FRAME => "tui.draw_frame",
 });

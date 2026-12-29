@@ -1,6 +1,6 @@
 [package]
 name = "agent-otel"
-version = "0.4.0"
+version = "0.5.0"
 edition = "2024"
 description = "Shared Rust observability runtime with typed instrumentation, local subscriptions and OTLP export"
 repository = "https://github.com/commonrom/AgentOTel"
@@ -8,12 +8,14 @@ publish = false
 
 [features]
 default = ["local", "otlp"]
-directives = ["local", "dep:tracing", "dep:tracing-subscriber"]
+native = ["runtime", "opentelemetry/metrics", "opentelemetry_sdk/experimental_metrics_custom_reader"]
+directives = ["local", "dep:tracing", "dep:tracing-subscriber", "dep:tracing-log"]
 runtime = ["dep:http", "dep:serde_json", "dep:anyhow", "dep:opentelemetry", "dep:opentelemetry_sdk", "dep:uuid"]
 local = ["runtime", "dep:chrono", "dep:serde_json"]
 otlp = ["dep:httpdate", "dep:rand", "runtime", "dep:opentelemetry-proto", "dep:prost", "dep:reqwest", "dep:serde_json"]
 
 [dependencies]
+tracing-log = { version = "0.2", optional = true, default-features = false, features = ["std"] }
 tracing = { version = "0.1", optional = true, default-features = false, features = ["std"] }
 tracing-subscriber = { version = "0.3", optional = true, default-features = false, features = ["registry"] }
 httpdate = { version = "1", optional = true }

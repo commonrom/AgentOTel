@@ -13,7 +13,10 @@ use std::{collections::BTreeSet, sync::Arc};
 // than sampled. Enforce field widths and keep all eight bits on round trips.
 fn parse_parent(raw: &str, state: Option<&str>) -> Option<SpanContext> {
     let raw = raw.trim_matches([' ', '\t']);
-    if !(55..=512).contains(&raw.len()) || !raw.bytes().all(|c| c.is_ascii_graphic()) {
+    if raw.contains(',')
+        || !(55..=512).contains(&raw.len())
+        || !raw.bytes().all(|c| c.is_ascii_graphic())
+    {
         return None;
     }
     let mut fields = raw.splitn(5, '-');
@@ -109,6 +112,37 @@ impl RequestContext {
         })
     }
 
+    /// Re-enter a validated context without creating a synthetic child or a lease.
+    pub fn in_scope<R>(&self, f: impl FnOnce() -> R) -> R {
+        let _entered = self.scoped().attach();
+        f()
+    }
+    /// Attach only while polling the supplied future, never across a suspension.
+    pub fn instrument<F: Future>(&self, future: F) -> impl Future<Output = F::Output> + use<F> {
+        use opentelemetry::trace::FutureExt;
+        future.with_context(self.scoped())
+    }
+    /// Reuse a native library's validated parent, including its sampling flags.
+    pub fn span_context(&self) -> &SpanContext {
+        &self.span
+    }
+    /// Forward only W3C fields. A journey is process-owned and not learned from a peer.
+    pub fn apply_headers(
+        &self,
+        headers: &mut HeaderMap,
+    ) -> Result<(), http::header::InvalidHeaderValue> {
+        let parent = HeaderValue::from_str(&self.traceparent())?;
+        let state = self
+            .tracestate()
+            .map(|s| HeaderValue::from_str(&s))
+            .transpose()?;
+        headers.insert(headers::TRACEPARENT, parent);
+        headers.remove(headers::TRACESTATE);
+        if let Some(value) = state {
+            headers.insert(headers::TRACESTATE, value);
+        }
+        Ok(())
+    }
     pub fn parse(parent: &str, state: Option<&str>) -> Option<Self> {
         parse_parent(parent, state).map(Self::local)
     }
@@ -203,19 +237,9 @@ impl Extractor for HttpHeaders<'_> {
 impl ActiveSpan<'_> {
     /// Add the actual span as the parent of the next hop. Replaces stale trace headers only.
     pub fn inject_http(&self, map: &mut HeaderMap) -> Result<(), http::header::InvalidHeaderValue> {
-        let ctx = self.context();
-        let parent = HeaderValue::from_str(&ctx.traceparent())?;
-        let state = ctx
-            .tracestate()
-            .map(|s| HeaderValue::from_str(&s))
-            .transpose()?;
         let journey = HeaderValue::from_str(self.journey_id())?;
-        map.insert(headers::TRACEPARENT, parent);
+        self.context().apply_headers(map)?;
         map.insert(headers::JOURNEY_ID, journey);
-        map.remove(headers::TRACESTATE);
-        if let Some(state) = state {
-            map.insert(headers::TRACESTATE, state);
-        }
         Ok(())
     }
 }

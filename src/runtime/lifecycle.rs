@@ -6,6 +6,13 @@ use std::{
 };
 use uuid::Uuid;
 
+/// Stable identity for early startup diagnostics and hosts that keep one journey
+/// across multiple runtime leases. This is not a trace ID or a wire parent.
+pub fn process_journey_id() -> &'static str {
+    static ID: std::sync::OnceLock<String> = std::sync::OnceLock::new();
+    ID.get_or_init(|| Uuid::new_v4().simple().to_string())
+}
+
 /// The first initialization owns output configuration until the last lease ends.
 #[derive(Default)]
 pub struct InitOptions {
@@ -13,6 +20,7 @@ pub struct InitOptions {
     pub(super) instance_id: Option<String>,
     pub(super) delivery: Option<super::Delivery>,
     pub(super) ignore_env: bool,
+    process_journey: bool,
     #[cfg(feature = "local")]
     pub(super) local_log: Option<std::path::PathBuf>,
 }
@@ -27,6 +35,12 @@ pub struct InitOptionsBuilder(InitOptions);
 impl InitOptionsBuilder {
     pub fn service_name(mut self, name: impl Into<String>) -> Self {
         self.0.service_name = name.into();
+        self
+    }
+    /// Share the process identity with code that must log before initialization.
+    /// Without this option, each new runtime retains its own independent journey.
+    pub fn process_journey(mut self) -> Self {
+        self.0.process_journey = true;
         self
     }
     pub fn instance_id(mut self, id: impl Into<String>) -> Self {
@@ -131,7 +145,8 @@ pub fn init(mut options: InitOptions) -> Result<ObservationGuard> {
     );
     if let Some(runtime) = registry.upgrade() {
         ensure!(
-            runtime.service_name == options.service_name
+            (!options.process_journey || runtime.journey_id() == process_journey_id())
+                && runtime.service_name == options.service_name
                 && options
                     .instance_id
                     .as_ref()
@@ -156,6 +171,10 @@ pub fn init(mut options: InitOptions) -> Result<ObservationGuard> {
     let dispatcher = super::adapters::install(&options, &instance)?;
     #[cfg(not(any(feature = "local", feature = "otlp")))]
     let dispatcher = super::Dispatcher::default();
+    let mut dispatcher = dispatcher;
+    if options.process_journey {
+        dispatcher.journey_id = process_journey_id().to_owned();
+    }
     let runtime = Arc::new(AgentOTel::new(options.service_name, instance, dispatcher));
     *registry = Arc::downgrade(&runtime);
     Ok(ObservationGuard(Some(runtime)))

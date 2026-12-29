@@ -8,7 +8,7 @@ Rust 进程内可观测组件。业务代码只负责记录发生了什么；每
 
 ## 作为 Git 依赖接入
 
-Cargo 包名 `agent-otel`，Rust 路径 `agent_otel`。这是独立的 `0.4.0` 接口，未发布到 crates.io。将下面的占位符替换为已验收的完整提交 SHA。同一进程中的宿主、库和 SDK 应使用完全相同的 Git URL 和 `rev`，避免加载多个运行时。
+Cargo 包名 `agent-otel`，Rust 路径 `agent_otel`。这是独立的 `0.5.0` 接口，未发布到 crates.io。将下面的占位符替换为已验收的完整提交 SHA。同一进程中的宿主、库和 SDK 应使用完全相同的 Git URL 和 `rev`，避免加载多个运行时。
 
 ```toml
 [dependencies]
@@ -16,6 +16,7 @@ agent-otel = { git = "https://github.com/commonrom/AgentOTel.git", rev = "<commi
 ```
 
 - 默认启用 `local` 和 `otlp`。`local` 仅含文件输出，`otlp` 仅含远端输出，两者都包含 `runtime`。
+- 需要原生仪表快照时单独开启 `native`；已有持久化队列可用 `otlp` 的单次确认接口。参见[长生命周期宿主](docs/api.md#长生命周期宿主05)。
 - 只负责上下文传递的 SDK 可使用 `default-features = false, features = ["runtime"]`。SDK 使用宿主传入的 `&AgentOTel` 或 `global()`，不自行初始化导出器。
 - 不启用任何 feature 时只保留声明目录和属性类型。用 `cargo run --locked --no-default-features --example catalog` 查看当前声明。
 

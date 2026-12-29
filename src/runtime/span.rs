@@ -17,6 +17,46 @@ pub mod headers {
     pub const TRACESTATE: &str = "tracestate";
 }
 
+// A detached operation pins the same runtime until it ends. Child guards still
+// borrow the parent. Do not retain an Arc<Dispatcher> without a runtime lease.
+enum Owner<'a> {
+    Parent(&'a Tracer),
+    Lease(super::ObservationGuard),
+}
+
+impl std::ops::Deref for Owner<'_> {
+    type Target = Tracer;
+    fn deref(&self) -> &Tracer {
+        match self {
+            Self::Parent(tracer) => tracer,
+            Self::Lease(runtime) => &runtime.trace,
+        }
+    }
+}
+
+impl super::ObservationGuard {
+    /// Consume this lease to let an operation cross a task or event-loop boundary.
+    /// Drop still completes exactly once. Acquire the lease with `global()`.
+    pub fn into_trace(self, trace: TraceDef) -> ActiveSpan<'static> {
+        ActiveSpan::begin(
+            Owner::Lease(self),
+            Operation::Root(trace),
+            SpanKind::Internal,
+            None,
+        )
+    }
+
+    /// Continue validated work without borrowing a task-local guard.
+    pub fn into_span(self, span: SpanDef, parent: &RequestContext) -> ActiveSpan<'static> {
+        ActiveSpan::begin(
+            Owner::Lease(self),
+            Operation::Child(span),
+            SpanKind::Internal,
+            Some(parent),
+        )
+    }
+}
+
 pub struct Tracer {
     pub(super) dispatcher: Arc<Dispatcher>,
 }
@@ -96,7 +136,7 @@ pub struct ActiveSpan<'a> {
     identity: RequestContext,
     links: Vec<SpanContext>,
     status: SpanStatus,
-    tracer: &'a Tracer,
+    tracer: Owner<'a>,
     operation: Operation,
     kind: SpanKind,
     attributes: Attributes,
@@ -108,6 +148,15 @@ pub struct ActiveSpan<'a> {
 impl<'a> ActiveSpan<'a> {
     fn new(
         tracer: &'a Tracer,
+        operation: Operation,
+        kind: SpanKind,
+        parent: Option<&RequestContext>,
+    ) -> Self {
+        Self::begin(Owner::Parent(tracer), operation, kind, parent)
+    }
+
+    fn begin(
+        tracer: Owner<'a>,
         operation: Operation,
         kind: SpanKind,
         parent: Option<&RequestContext>,
@@ -225,7 +274,7 @@ impl<'a> ActiveSpan<'a> {
     /// ```
     pub fn start_span(&self, span: SpanDef) -> ActiveSpan<'_> {
         ActiveSpan::new(
-            self.tracer,
+            &self.tracer,
             Operation::Child(span),
             SpanKind::Internal,
             Some(&self.identity),
@@ -240,7 +289,7 @@ impl<'a> ActiveSpan<'a> {
 
     pub fn start_client(&self, span: SpanDef) -> ActiveSpan<'_> {
         ActiveSpan::new(
-            self.tracer,
+            &self.tracer,
             Operation::Child(span),
             SpanKind::Client,
             Some(&self.identity),
