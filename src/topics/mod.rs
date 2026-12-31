@@ -20,6 +20,7 @@
 //! # Ok::<(), anyhow::Error>(())
 //! ```
 mod catalog;
+pub mod semconv;
 mod signals;
 mod span;
 mod subscription;
@@ -43,6 +44,10 @@ pub type Attributes = BTreeMap<String, AttributeValue>;
 #[derive(Debug)]
 pub struct Resource {
     pub service_name: String,
+    /// `service.instance.id`: this local runtime instance.
+    pub service_instance_id: Uuid,
+    /// Local journey, currently one per instance. Only client subscribers should
+    /// map this to `session.id` on logs and spans; see [`semconv`].
     pub journey_id: Uuid,
 }
 
@@ -84,9 +89,11 @@ impl Builder {
                 && !self.service_name.chars().any(char::is_control),
             "invalid service.name"
         );
+        let instance_id = Uuid::new_v4();
         let resource = Arc::new(Resource {
             service_name: self.service_name,
-            journey_id: Uuid::new_v4(),
+            service_instance_id: instance_id,
+            journey_id: instance_id,
         });
         let mut registry = process::lock();
         #[cfg(feature = "runtime")]

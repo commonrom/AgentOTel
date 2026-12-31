@@ -23,6 +23,8 @@ lookup.end();
 ctx.end();
 ```
 
+**用户旅程与 AI 对话分开查询。** 本地 `journey_id` 与 `service_instance_id` 暂用同一个 UUID。宿主订阅方可用 [`topics::semconv`](src/topics/semconv.rs) 将实例标识写入 Resource 的 `service.instance.id`，将客户端旅程写入日志和 Span 的 `session.id`，把业务显式提供的 `conversation_id` 映射为 `gen_ai.conversation.id`。共享服务端可选择不输出 `session.id`。这些 ID 不会自动变成指标维度。见[代码与映射规则](docs/design/2026-12-29/context.md)。
+
 [可执行示例](examples/topics.rs) · [声明、订阅与交付边界](docs/design/2026-12-29/topics.md) · [上下文](docs/design/2026-12-29/context.md) · [验证与待定项](docs/design/2026-12-29/verification.md)
 
 ```sh

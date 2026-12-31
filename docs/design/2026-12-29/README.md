@@ -42,8 +42,11 @@
 | ADR-11 | 框架只提供 `Subscriber` 抽象，不内置本地或远端订阅方 | 协议、格式、端点和采样由消费方决定 |
 | ADR-12 | 启动时用代码注册，`init` 后不可修改；先匹配 Topic 再按 AND、OR、NOT 过滤 | 没有隐式订阅、运行时配置或热更新 |
 | ADR-13 | **是否排队、超时后的丢弃或保留、重试等均由 Subscriber 决定** | Topic 是路由标识，不是队列；不同目的地的交付要求不同 |
+| ADR-14 · 2027-01-01 | 本地保留 `journey_id` 和 `service_instance_id`，启动时共用一个 UUID。由订阅方[映射标准属性](context.md) | 实例、客户端旅程和 AI 对话是三个查询维度，不能用服务进程代表某个用户 |
 
 ADR-13 取代早期关于框架按消费方建立 A/B/C 队列的示意。它也排除了框架维护一个公共发布队列或按三类信号固定建队列的方案。没有队列的 Subscriber 同样合法。业务负责在创建记录前脱敏；`topics` 不按字段名猜测敏感性。没有消费者或收到未采样标记都不阻断本地生产及上下文传播。
+
+ADR-14 回答了 [2026-12-30 备份](https://github.com/commonrom/AgentOTel/blob/2e2b0cad0c0eabb1d342b132d5f8faab4dab4d73/docs/design/2026-12-30-architecture-checkpoint.md) 中的身份问题。历史备份保留原文。下一项仍是 `Record` 模型及 Span 发布时间。
 
 ## 继续评审
 

@@ -1,6 +1,7 @@
 //! The application owns the declarations and subscriber. No adapter is installed by the library.
 use agent_otel::topics::{
     Builder, Counter, Filter, Level, Record, Signal, SpanDef, SpanKind, TraceDef,
+    semconv::{self, CONVERSATION_ID, SessionSource},
 };
 use std::sync::Arc;
 
@@ -32,7 +33,9 @@ fn main() -> anyhow::Result<()> {
     builder.register(spans::LOOKUP)?;
     builder.register(metric::CALLS)?;
     builder.subscribe("*", Filter::all(), |r: Arc<Record>| {
-        println!("all: {} {:?} {:?}", r.topic, r.signal, r.attributes)
+        // This subscriber represents a single-user client. A shared service uses Omit.
+        let attrs = semconv::record_attributes(&r, SessionSource::LocalJourney);
+        println!("all: {} {:?} {attrs:?}", r.topic, r.signal)
     })?;
     let warning = Filter::new(|r| {
         matches!(
@@ -53,18 +56,29 @@ fn main() -> anyhow::Result<()> {
         )
     });
     builder.subscribe("logs", warning.or(error), |r: Arc<Record>| {
-        println!("alerts: {:?}", r.signal)
+        // A different subscriber can still use the local vocabulary.
+        println!(
+            "alerts: journey_id={} {:?}",
+            r.resource.journey_id, r.signal
+        )
     })?;
     builder.subscribe("metrics.demo.*", Filter::all(), |r: Arc<Record>| {
         println!("counts: {:?}", r.signal)
     })?;
 
     let otel = builder.init()?;
+    println!(
+        "resource: {:?}",
+        semconv::resource_attributes(otel.resource())
+    );
     otel.log.info("ready");
     let mut ctx = otel.new(traces::RUN)?;
+    let conversation_id = "conversation-42";
+    ctx.set_attribute(CONVERSATION_ID, conversation_id);
     ctx.set_attribute("batch", 7);
     let (user, account) = ("example", "12345");
     ctx.log
+        .attr(CONVERSATION_ID, conversation_id)
         .attr("user", mask_user_name(user))
         .attr("account", mask_account(account))
         .info("用户登录");

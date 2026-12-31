@@ -9,10 +9,13 @@ cargo run --locked --no-default-features --features topics --example topics
 cargo test --locked --no-default-features --features topics
 cargo test --locked --no-default-features --features topics --test topics -- --exact one_root_across_processes
 cargo test --locked --all-features --test topics --test local
+cargo test --locked --all-features --test otlp -- --exact topics_client_identity_survives_otlp_http
 ```
 
 - [topics.rs](../../../tests/topics.rs) 验证注册冲突、维度校验、无订阅传播、跨任务隔离、Span 生命周期、静态过滤、同一记录多方接收、失败隔离与最后句柄关闭。开启两套 feature 时检查运行时互斥。
-- `one_root_across_processes` 启动真实子进程，用环境变量传递 W3C `traceparent`。接收端只注册子操作，校验共享 Trace ID 与远端父 Span ID。发送端检查唯一根、根结束后新建的同级子操作、根角色及 Topic。此测试不涉及网络传输或外部接收端。
+- `one_root_across_processes` 启动真实子进程，用环境变量传递 W3C `traceparent`。接收端只注册子操作，校验共享 Trace ID 与远端父 Span ID。发送端检查实例不同、唯一根、根结束后新建的同级子操作、根角色及 Topic。此测试不涉及网络传输或外部接收端。
+- `subscribers_separate_local_journey_conversation_and_metric_dimensions`、`mapped_attributes_do_not_duplicate_or_override_managed_ids` 验证客户端与共享服务的不同策略、未关联日志、两场对话、指标维度、字段冲突与原记录不变。
+- [topics_client_identity_survives_otlp_http](../../../tests/otlp.rs) 用测试宿主将 `topics` 日志编码为 OTLP Protobuf，通过 HTTP 发给本机回环接收端，解码后分别检查 Resource、日志属性和链路原生字段。这是单条日志的线协议测试，不是内置导出器或外部平台验收。
 - Rustdoc 反例检查 `TraceDef` 与 `SpanDef` 类型混用、重复使用子操作构建器、快照越权和重复 `end()`。默认 API 的[本地文件测试](../../../tests/local.rs)检查链式写法保留关联与原有脱敏规则。
 - [示例](../../../examples/topics.rs)只向标准输出展示宿主收到的事件，不代表已接入外部平台、业务应用或通信 SDK。
 

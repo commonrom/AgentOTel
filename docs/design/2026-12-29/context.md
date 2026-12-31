@@ -2,16 +2,47 @@
 
 [返回决策索引](README.md) · 以下为 `topics` 预览用法。完整示例见 [examples/topics.rs](../../../examples/topics.rs)。
 
-## 一次操作的身份
+## 实例、用户旅程和 AI 对话（2027-01-01）
 
-| 身份 | 何时变化 | 如何使用 |
+`topics` 运行时初始化时生成一个随机 UUID，分别赋给 `Resource.service_instance_id` 和 `Resource.journey_id`。每个进程独立生成，重启时两个字段一起更新。前者用于定位服务实例，后者用于还原一次本地运行的用户行为。**共用值是当前产品约定，不是 OpenTelemetry 要求这两个概念等价。**
+
+| 来源 | 订阅方选用的 OTel 字段 | 位置与规则 |
 |---|---|---|
-| Journey ID | 进程启动时生成，重启后更新 | 本地进程关联；不以对端值覆盖 |
-| Session ID | 由业务管理，可跨进程、跨多轮交互 | 业务关联属性，不作为父节点 |
-| Trace ID | 每次独立交互生成，接续调用时保留 | 不把整场会话变成一条永不结束的链路 |
-| Span ID | 每次具体操作生成 | 除根操作外，父节点来自显式传入的上下文 |
+| `resource.service_name`、`resource.service_instance_id` | `service.name`、`service.instance.id` | 三类信号共用的 OTLP Resource，不重复放入每条记录 |
+| `resource.journey_id` | `session.id` | 只有选择 `SessionSource::LocalJourney` 的订阅方才写入日志和 Span 属性；启动日志也可关联，无须生成 Trace |
+| 显式业务属性 `conversation_id` | `gen_ai.conversation.id` | 带该值的日志和 Span；一场 AI 对话可以跨多轮、跨重启 |
+| `record.context` | Trace ID、Span ID | 使用日志和 Span 的原生字段；无上下文时保持为空，绝不用旅程或对话 ID 补齐 |
+| `Signal::Span.parent_id` | Parent Span ID | 根节点无父，其他操作使用显式父身份 |
 
-同一 Session 的两轮交互使用两条 Trace。一次交互可以横跨多个 Journey。独立后台任务另起 Trace；必要时用 Link 表达因果关系。
+例如，用户在同一次启动中先后打开两场对话。下表为**选用映射后的字段**，短 ID 仅供示意：
+
+| 记录 | `service.instance.id` | `session.id` | `gen_ai.conversation.id` | Trace ID |
+|---|---|---|---|---|
+| 客户端启动日志 | I1 | I1 | — | — |
+| 对话 A 第一轮 | I1 | I1 | A | T1 |
+| 共享服务端接续第一轮，业务显式绑定 A | I2 | — | A | T1 |
+| 对话 A 第二轮 | I1 | I1 | A | T2 |
+| 同一客户端打开对话 B | I1 | I1 | B | T3 |
+| 客户端重启并恢复 A | I3 | I3 | A | T4 |
+
+查一次客户端使用过程用 `session.id`，查跨启动的同一对话用 `gen_ai.conversation.id`，跨进程下钻用 Trace ID。共享服务端应选 `SessionSource::Omit`，不把自己的实例冒充为调用者的旅程。`propagation()` 仍只输出 W3C Trace Context，不增加 Baggage、自定义标头或对话 ID。没有假设一个网络连接只服务一个用户。
+
+### 在 Subscriber 内映射，不改生产记录
+
+```rust
+use agent_otel::topics::semconv::{self, SessionSource};
+
+let resource = semconv::resource_attributes(&record.resource);
+let attrs = semconv::record_attributes(&record, SessionSource::LocalJourney);
+```
+
+两个函数都返回 OTel `KeyValue` 列表，资源属性可按实例缓存。它们不创建订阅方、Exporter、队列或网络请求。本地文件订阅方仍能直接读取 `record.resource.journey_id`。请在发布前完成脱敏，映射不是脱敏器。
+
+- `service.name`、`service.instance.id`、`journey.id`、`journey_id` 和 `session.id` 是此映射保留的键，普通属性不能覆写身份。标准输出不额外产生 `journey.id`。`Omit` 即使遇到同名输入属性也不输出 `session.id`。
+- 业务可通过 `semconv::CONVERSATION_ID` 设置 `conversation_id`，或直接设置 `gen_ai.conversation.id`。仅接受非空白字符串；两者都有效时标准键优先，只输出一次。框架不猜测其他业务字段的含义，不从上一条记录补值。
+- 上述保留键和两种对话键都不输出为指标维度。**不要用这些键声明可区分时间序列的维度**；其他已声明维度原样保留。映射不会改变原始 `Record` 或其他订阅方的过滤结果。
+
+参考：[服务实例约定](https://opentelemetry.io/docs/specs/semconv/resource/service/)、[客户端 Session](https://github.com/open-telemetry/semantic-conventions-client-side/blob/main/docs/attributes/session.md)、[GenAI 对话字段](https://github.com/open-telemetry/semantic-conventions-genai/blob/main/model/gen-ai/registry.yaml)。后两者仍在演进，因此该映射放在订阅方可选的辅助函数中，不改变默认 Adapter 的字段契约。
 
 ## 一条 Trace，一个根 Span
 
@@ -76,4 +107,4 @@ later.end();
 
 `ctx.log.attr(k, v).info(message)` 只在调用 `info` 时发布；丢弃未完成的链不会发布。`ctx.attr(k, v).start(def)` 给即将创建的子操作加属性，`ctx.set_attribute(k, v)` 修改当前仍存活的本地操作。业务在传入正文和属性前完成脱敏。预览不自动复制父属性，不对最终继承策略作约定。
 
-`ctx.metric.attr("result", "ok").counter(metric::CALLS, 1)?` 校验声明的维度键，维度值的基数由业务控制。Trace / Span 关联信息独立于维度；不把 Journey、Session、Trace、Span ID 自动用作标签。
+`ctx.metric.attr("result", "ok").counter(metric::CALLS, 1)?` 校验声明的维度键，维度值的基数由业务控制。Trace / Span 关联信息独立于维度；不把旅程、对话、Trace、Span ID 自动用作标签。

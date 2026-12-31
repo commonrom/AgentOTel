@@ -1,6 +1,10 @@
 #![cfg(feature = "topics")]
+use agent_otel::topics::semconv::{
+    CONVERSATION_ID, SessionSource, record_attributes, resource_attributes,
+};
 use agent_otel::topics::*;
 use anyhow::Result;
+use opentelemetry::KeyValue;
 use std::sync::{
     Arc, Mutex,
     atomic::{AtomicUsize, Ordering::SeqCst},
@@ -127,6 +131,8 @@ fn one_root_across_processes() -> Result<()> {
         };
         // Report the subscriber's observed IDs, not the input carrier.
         let trace_id = records[0].context.as_ref().unwrap().trace_id();
+        assert!(record_attributes(&records[0], SessionSource::Omit).is_empty());
+        println!("\ninstance {}", records[0].resource.service_instance_id);
         println!("continued {trace_id} parent {id}");
         return Ok(());
     }
@@ -150,7 +156,16 @@ fn one_root_across_processes() -> Result<()> {
         root.identity().trace_id(),
         client.identity().span_id()
     );
-    assert!(String::from_utf8(output.stdout)?.contains(&expected));
+    let stdout = String::from_utf8(output.stdout)?;
+    assert!(stdout.contains(&expected));
+    let receiver = stdout
+        .lines()
+        .find_map(|line| line.strip_prefix("instance "))
+        .unwrap();
+    assert_ne!(
+        uuid::Uuid::parse_str(receiver)?,
+        otel.resource().service_instance_id
+    );
     client.end();
     let parent = root.context();
     root.end();
@@ -219,6 +234,95 @@ fn log_attrs_publish_at_the_terminal_call_only_and_do_not_leak() -> Result<()> {
 }
 
 #[test]
+fn subscribers_separate_local_journey_conversation_and_metric_dimensions() -> Result<()> {
+    let _guard = TEST_PROCESS.lock().unwrap();
+    let mut b = builder()?;
+    let events = Capture::default();
+    b.subscribe("*", Filter::all(), events.clone())?;
+    let otel = b.init()?;
+    let id = otel.resource().service_instance_id.to_string();
+    assert_eq!(
+        resource_attributes(otel.resource()),
+        [
+            KeyValue::new("service.name", "example"),
+            KeyValue::new("service.instance.id", id.clone()),
+        ]
+    );
+    otel.log.info("ready");
+    let mut root = otel.new(RUN)?;
+    root.set_attribute(CONVERSATION_ID, "chat-a");
+    root.log
+        .attr(CONVERSATION_ID, "chat-a")
+        .attr("attempt", 1)
+        .info("turn");
+    root.start(STEP)?.end(); // No implicit inheritance of business attributes.
+    root.metric.attr("result", "ok").counter(CALLS, 1)?;
+    root.end();
+    let mut another = otel.new(RUN)?;
+    another.set_attribute(CONVERSATION_ID, "chat-b");
+    another.end();
+
+    let items = events.take();
+    assert_eq!(items.len(), 6);
+    let client = |i: usize| record_attributes(&items[i], SessionSource::LocalJourney);
+    let session = KeyValue::new("session.id", id);
+    let chat = KeyValue::new("gen_ai.conversation.id", "chat-a");
+    assert!(items[0].context.is_none());
+    assert_eq!(client(0), std::slice::from_ref(&session));
+    assert_eq!(
+        client(1),
+        [
+            KeyValue::new("attempt", 1_i64),
+            session.clone(),
+            chat.clone()
+        ]
+    );
+    assert_eq!(client(2), std::slice::from_ref(&session));
+    assert_eq!(client(3), [KeyValue::new("result", "ok")]);
+    assert_eq!(client(4), [session.clone(), chat.clone()]);
+    assert_eq!(
+        client(5),
+        [session, KeyValue::new("gen_ai.conversation.id", "chat-b")]
+    );
+    assert_eq!(record_attributes(&items[4], SessionSource::Omit), [chat]);
+    assert_eq!(items[4].attributes.len(), 1);
+    assert_eq!(items[4].attributes[CONVERSATION_ID], "chat-a".into());
+    Ok(())
+}
+
+#[test]
+fn mapped_attributes_do_not_duplicate_or_override_managed_ids() -> Result<()> {
+    let _guard = TEST_PROCESS.lock().unwrap();
+    let mut b = builder()?;
+    let events = Capture::default();
+    b.subscribe("logs", Filter::all(), events.clone())?;
+    let otel = b.init()?;
+    otel.log
+        .attr("session.id", "wrong")
+        .attr("service.instance.id", "wrong")
+        .attr("journey.id", "wrong")
+        .attr("journey_id", "wrong")
+        .attr(CONVERSATION_ID, "alias")
+        .attr("gen_ai.conversation.id", "canonical")
+        .info("both");
+    otel.log.attr(CONVERSATION_ID, "  ").info("blank");
+    otel.log.attr(CONVERSATION_ID, 42).info("not a string");
+    let items = events.take();
+    let chat = KeyValue::new("gen_ai.conversation.id", "canonical");
+    assert_eq!(
+        record_attributes(&items[0], SessionSource::LocalJourney),
+        [
+            KeyValue::new("session.id", otel.resource().journey_id.to_string()),
+            chat.clone()
+        ]
+    );
+    assert_eq!(record_attributes(&items[0], SessionSource::Omit), [chat]);
+    assert!(record_attributes(&items[1], SessionSource::Omit).is_empty());
+    assert!(record_attributes(&items[2], SessionSource::Omit).is_empty());
+    Ok(())
+}
+
+#[test]
 fn topic_first_then_short_circuit_and_shared_non_exclusive_handoff() -> Result<()> {
     let _guard = TEST_PROCESS.lock().unwrap();
     let mut b = builder()?;
@@ -249,6 +353,11 @@ fn topic_first_then_short_circuit_and_shared_non_exclusive_handoff() -> Result<(
     ctx.end();
     let items = all.take();
     assert_eq!(items.len(), 5);
+    let instance_id = otel.resource().service_instance_id;
+    for record in &items {
+        assert_eq!(record.resource.service_instance_id, instance_id);
+        assert_eq!(record.resource.journey_id, instance_id);
+    }
     assert_eq!(*evaluations.lock().unwrap(), ["info", "info", "warn"]);
     for (capture, index) in [(alerts, 1), (counts, 2), (exact, 2)] {
         let subset = capture.take();
@@ -322,6 +431,10 @@ fn propagation_is_independent_of_subscribers_sampling_and_journeys() -> Result<(
     let _guard = TEST_PROCESS.lock().unwrap();
     let (journey, wire, identity) = {
         let otel = builder()?.init()?; // no subscribers
+        assert_eq!(
+            otel.resource().journey_id,
+            otel.resource().service_instance_id
+        );
         let ctx = otel.new(RUN)?;
         (
             otel.resource().journey_id,
@@ -352,6 +465,9 @@ fn propagation_is_independent_of_subscribers_sampling_and_journeys() -> Result<(
     child.end();
     let items = events.take();
     assert_eq!(items.len(), 1);
+    let resource = &items[0].resource;
+    assert_eq!(resource.journey_id, otel.resource().journey_id);
+    assert_eq!(resource.service_instance_id, resource.journey_id);
     assert!(
         matches!(&items[0].signal, Signal::Span {parent_id: Some(id), ..} if *id == identity.span_id())
     );

@@ -159,6 +159,98 @@ fn text<'a>(attrs: &'a [KeyValue], key: &str) -> &'a str {
     value
 }
 
+/// A host subscriber hands off the event. Only the test host owns the OTLP transport.
+#[cfg(feature = "topics")]
+#[test]
+fn topics_client_identity_survives_otlp_http() -> Result<()> {
+    use agent_otel::topics::{
+        Builder, Filter, Record, TraceDef,
+        semconv::{self, CONVERSATION_ID, SessionSource},
+    };
+    use opentelemetry_proto::{
+        tonic::{
+            logs::v1::{LogRecord, ResourceLogs, ScopeLogs},
+            resource::v1::Resource,
+        },
+        transform::common::tonic::Attributes as ProtoAttrs,
+    };
+    use std::{sync::mpsc, time::Duration};
+
+    let (tx, rx) = mpsc::channel();
+    let mut b = Builder::new("demo");
+    const RUN: TraceDef = TraceDef::new("demo.run");
+    b.register(RUN)?;
+    b.subscribe("logs", Filter::all(), move |r: Arc<Record>| {
+        tx.send(r).unwrap();
+    })?;
+    let otel = b.init()?;
+    let span = otel.new(RUN)?;
+    span.log.attr(CONVERSATION_ID, "chat-a").info("inside");
+    let timeout = Duration::from_secs(5);
+    let r = rx.recv_timeout(timeout)?;
+    let ctx = r.context.as_ref().unwrap();
+    let log = LogRecord {
+        trace_id: ctx.trace_id().to_bytes().to_vec(),
+        span_id: ctx.span_id().to_bytes().to_vec(),
+        attributes: ProtoAttrs::from(semconv::record_attributes(&r, SessionSource::LocalJourney)).0,
+        ..Default::default()
+    };
+    let payload = ExportLogsServiceRequest {
+        resource_logs: vec![ResourceLogs {
+            resource: Some(Resource {
+                attributes: ProtoAttrs::from(semconv::resource_attributes(&r.resource)).0,
+                ..Default::default()
+            }),
+            scope_logs: vec![ScopeLogs {
+                log_records: vec![log],
+                ..Default::default()
+            }],
+            ..Default::default()
+        }],
+    };
+
+    let server = Server::http("127.0.0.1:0").map_err(|e| anyhow!(e))?;
+    let url = format!("http://{}/v1/logs", server.server_addr());
+    let receiver = thread::spawn(move || -> Result<_> {
+        let mut req = server
+            .recv_timeout(timeout)?
+            .ok_or_else(|| anyhow!("no OTLP request"))?;
+        assert_eq!(req.url(), "/v1/logs");
+        let mut data = Vec::new();
+        req.as_reader().read_to_end(&mut data)?;
+        req.respond(Response::empty(200))?;
+        Ok(ExportLogsServiceRequest::decode(data.as_slice())?)
+    });
+    reqwest::blocking::Client::builder()
+        .no_proxy()
+        .timeout(timeout)
+        .build()?
+        .post(url)
+        .header("content-type", "application/x-protobuf")
+        .body(payload.encode_to_vec())
+        .send()?
+        .error_for_status()?;
+    let received = receiver.join().unwrap()?;
+    let group = &received.resource_logs[0];
+    let resource = &group.resource.as_ref().unwrap().attributes;
+    assert_eq!(resource.len(), 2);
+    assert_eq!(text(resource, "service.name"), "demo");
+    assert_eq!(
+        text(resource, "service.instance.id"),
+        otel.resource().service_instance_id.to_string()
+    );
+    let log = &group.scope_logs[0].log_records[0];
+    assert_eq!(log.attributes.len(), 2);
+    assert_eq!(
+        text(&log.attributes, "session.id"),
+        otel.resource().journey_id.to_string()
+    );
+    assert_eq!(text(&log.attributes, "gen_ai.conversation.id"), "chat-a");
+    assert_eq!(log.trace_id, span.identity().trace_id().to_bytes());
+    assert_eq!(log.span_id, span.identity().span_id().to_bytes());
+    Ok(())
+}
+
 #[test]
 fn loopback_decodes_filtered_otlp_requests_and_real_parentage() -> Result<()> {
     let server = Arc::new(Server::http("127.0.0.1:0").map_err(|e| anyhow!(e))?);

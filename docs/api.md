@@ -9,6 +9,33 @@ ctx.log
     .info("用户登录");
 ```
 
+## `topics` 预览：订阅方选择标准属性
+
+只需 `default-features = false, features = ["topics"]`。`semconv` 返回 `Vec<opentelemetry::KeyValue>`，不初始化 Exporter，不改变其他订阅方收到的 `Record`。
+
+```rust
+use agent_otel::topics::{Builder, Filter, Record, TraceDef,
+    semconv::{self, CONVERSATION_ID, SessionSource}};
+use std::sync::Arc;
+
+let mut builder = Builder::new("demo");
+const TURN: TraceDef = TraceDef::new("demo.turn");
+builder.register(TURN)?;
+builder.subscribe("*", Filter::all(), |r: Arc<Record>| {
+    let resource = semconv::resource_attributes(&r.resource);
+    let attrs = semconv::record_attributes(&r, SessionSource::LocalJourney);
+    // 仅演示。由宿主编码和交付；共享服务端用 SessionSource::Omit。
+    println!("{resource:?} {} {attrs:?}", r.topic);
+})?;
+let otel = builder.init()?;
+let mut turn = otel.new(TURN)?;
+turn.set_attribute(CONVERSATION_ID, "chat-a");
+turn.log.attr(CONVERSATION_ID, "chat-a").info("收到输入");
+turn.end();
+```
+
+`CONVERSATION_ID` 对应输入键 `conversation_id`。如果业务已有表示 AI 对话的 Session ID，把其值传给这个键；不要把它写成 `session.id`。对话属性不自动从父 Span 复制到日志或子操作。完整规则见[身份映射](design/2026-12-29/context.md)，OTLP 编码示例见[回环测试](../tests/otlp.rs)。以下默认 Adapter API 不经过此映射，旧的 `session_id` 等字段不变。
+
 ## 默认 Adapter API
 
 先运行 `cargo doc --locked --all-features --no-deps --open` 查看完整类型和方法签名。下面列出调用顺序与生命周期。
